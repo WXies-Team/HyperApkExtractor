@@ -4,14 +4,14 @@
 
 [![build](https://github.com/WXies-Team/HyperApkExtractor/actions/workflows/analysis.yml/badge.svg)](https://github.com/WXies-Team/HyperApkExtractor/actions/workflows/analysis.yml) [![release](https://img.shields.io/github/v/release/WXies-Team/HyperApkExtractor)](https://github.com/WXies-Team/HyperApkExtractor/releases)
 
-一个处理 HyperOS ROM 的命令行工具：把 ROM 里的镜像解包，取出并整理系统 APK——改包名、改版本号、改文件名，按需清理。
+一个处理 HyperOS ROM 的命令行工具：解包 ROM 里的镜像，取出并整理系统 APK——改包名、改版本号、改文件名，按需清理。
 
 ## 它能做什么
 
 给它一个 ROM 下载链接或一个本地 ZIP，它会走完整条链路：下载 ROM → 取出 `payload.bin` → 解出指定镜像 → 提取文件 → 整理 APK（删除、重命名、更新版本与名称）→ 清理多余文件，最后还能打印包信息。
 
 ```bash
-python main.py [-h] [-d URL] [-p] [-i] [-f] [-t] [-a] [-n] [-u] [-m] [-c] [-o]
+python main.py [-h] [-d URL] [-p] [-i] [-f] [-t Int String] [-a] [-n] [-u] [-m] [-c] [-o]
 ```
 
 ```bash
@@ -21,8 +21,9 @@ python main.py [-h] [-d URL] [-p] [-i] [-f] [-t] [-a] [-n] [-u] [-m] [-c] [-o]
     -p, --extract-payload
                           从 zip 中提取 payload.bin
     -i, --img             从 payload.bin 中提取指定镜像
-    -f, --files           从镜像中提取文件
-    -t, --devicetype      修改字典设备类型（两个参数）：0/1=不备份/备份，ph/f/p=phone/fold/pad
+    -f, --files           从 EROFS 镜像中提取文件
+    -t, --devicetype Int String
+                          修改字典类型（两个参数）：0/1=不备份/备份，ph/f/p/fp=phone/fold/tablet/flip
     -a, --apk             删除指定的 APK
     -n, --rename          重命名 APK 文件
     -u, --update-version  更新 APK 版本
