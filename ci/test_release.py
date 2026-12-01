@@ -3,6 +3,9 @@
 
 跑法：python3 ci/test_release.py（stdlib unittest，无需安装依赖）
 """
+import json
+import os
+import tempfile
 import unittest
 import unittest.mock
 
@@ -194,12 +197,101 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(doc["versionCode"], 1000202)
         self.assertEqual(doc["channel"], "beta")
         self.assertEqual(doc["commit"], "abc123")
+        self.assertNotIn("minBetaVersionCode", doc)
         art = doc["artifacts"][0]
         self.assertEqual(art["platform"], "android-arm64-v8a")
         self.assertEqual(art["fileName"], fname)
         self.assertEqual(art["url"], f"https://storage.horatio.cn/{release.PROJECT}/beta/1.0.2.2/{fname}")
         self.assertEqual(art["size"], 9)
         self.assertEqual(len(art["sha256"]), 64)
+
+    def test_manifest_has_no_beta_floor(self):
+        # beta 门槛已迁到 policy.json；version.json 只留产物与校验信息
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, f"{release.PROJECT}-1.0.2.3-android-arm64-v8a.apk")
+            open(path, "wb").write(b"apk-bytes")
+            doc = release.build_manifest([path], "1.0.2.3", 1000203, "beta", "", "")
+        self.assertNotIn("minBetaVersionCode", doc)
+
+
+class PolicyTest(unittest.TestCase):
+    def _write(self, doc):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
+        json.dump(doc, fh)
+        fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def test_read_policy_source(self):
+        path = self._write({"schemaVersion": 1, "minSupportedVersionCode": 1000300})
+        self.assertEqual(release.read_policy_source(path), {
+            "schemaVersion": 1,
+            "minSupportedVersionCode": 1000300,
+        })
+
+    def test_read_policy_source_ignores_extra_fields(self):
+        path = self._write({
+            "schemaVersion": 1,
+            "minSupportedVersionCode": 1000300,
+            "betaMinSupportedVersionCode": 1000402,
+            "revision": 4,
+        })
+        self.assertEqual(release.read_policy_source(path), {
+            "schemaVersion": 1,
+            "minSupportedVersionCode": 1000300,
+        })
+
+    def test_read_policy_source_rejects_bad_values(self):
+        base = {"schemaVersion": 1, "minSupportedVersionCode": 1000300}
+        cases = [
+            dict(base, schemaVersion=2),
+            dict(base, minSupportedVersionCode=-1),
+            dict(base, minSupportedVersionCode="1000300"),
+            {"schemaVersion": True, "minSupportedVersionCode": 1000300},
+        ]
+        for doc in cases:
+            with self.assertRaises(SystemExit):
+                release.read_policy_source(self._write(doc))
+
+    def test_merge_beta_versions_seeds_and_caps(self):
+        self.assertEqual(release.merge_beta_versions(1000326, 1000325, []), [1000326, 1000325])
+        self.assertEqual(
+            release.merge_beta_versions(1000327, 1000326, [1000326, 1000325]),
+            [1000327, 1000326, 1000325],
+        )
+        self.assertEqual(
+            release.merge_beta_versions(1000328, 1000327, [1000327, 1000326, 1000325]),
+            [1000328, 1000327, 1000326],
+        )
+        self.assertEqual(release.merge_beta_versions(1000328, 1000328, [1000327]), [1000328, 1000327])
+
+    def test_policy_floor_is_oldest(self):
+        self.assertEqual(release.policy_floor([1000327, 1000326, 1000325]), 1000325)
+        self.assertEqual(release.policy_floor([]), 0)
+
+    def test_build_policy_doc_increments_revision(self):
+        doc = release.build_policy_doc(
+            {"revision": 4}, 1000300, 1000325, [1000327, 1000326, 1000325]
+        )
+        self.assertEqual(doc["revision"], 5)
+        self.assertEqual(doc["minSupportedVersionCode"], 1000300)
+        self.assertEqual(doc["betaMinSupportedVersionCode"], 1000325)
+        self.assertEqual(doc["betaVersions"], [1000327, 1000326, 1000325])
+        self.assertIn("updatedAt", doc)
+
+    def test_build_policy_doc_caps_history(self):
+        doc = release.build_policy_doc({}, 1000300, 1000325, [1, 2, 3, 4])
+        self.assertEqual(doc["revision"], 1)
+        self.assertEqual(doc["betaVersions"], [1, 2, 3])
+
+    def test_validate_floors(self):
+        release.validate_stable_floor(1000300, 1000300)
+        release.validate_beta_floor(1000325, 1000326)
+        with self.assertRaises(SystemExit):
+            release.validate_stable_floor(1000401, 1000400)
+        for args in ((0, 1000400), (1000401, 1000400), (1000400, 0)):
+            with self.assertRaises(SystemExit):
+                release.validate_beta_floor(*args)
 
 
 class RemoteScriptArgsTest(unittest.TestCase):

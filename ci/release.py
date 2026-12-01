@@ -12,6 +12,7 @@ OpenList 协议实现，纯函数部分可单测。
   prepare        生成 changelog + release.md，然后构建产物
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
+  policy         发布最低版本策略（读 ci/release-policy.json，签名上传 policy.json）
   rollback       通道回滚（预检 → 备份 → 原子切换 → 外部验证 → 失败恢复 → 审计）
   server-build   Go 服务端测试 + 静态构建 + 打包 tar
   server-deploy  上传 tar → 原子切 symlink → supervisorctl → 健康检查 → 失败回滚
@@ -38,6 +39,7 @@ import urllib.request
 PROJECT = "HyperApkExtractor"
 PRODUCT_CN = "HyperOS"
 STORAGE = "https://storage.horatio.cn"
+POLICY_FILE = "ci/release-policy.json"
 APK_NAME_SUFFIX = "android-arm64-v8a"
 # 平台词形是白名单：旧的 `-android-arm64-release` 之类不能静默混进清单。
 ALLOWED_PLATFORMS = {
@@ -139,6 +141,15 @@ def write_env(pairs):
             fh.write(f"{key}={value}\n")
 
 
+def write_output(pairs):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        for key, value in pairs.items():
+            fh.write(f"{key}={value}\n")
+
+
 # ---------------------------------------------------------------- OpenList 协议
 
 def http_get(url, timeout=20):
@@ -194,6 +205,35 @@ def fetch_prev_commit(channel):
     except SystemExit:
         raise
     return (doc or {}).get("commit", "")
+
+
+def fetch_json_file(path, label, missing_ok=False):
+    """读 OpenList 上的任意 JSON；missing_ok 时缺失返回 None，其余错误 fail closed。"""
+    api = f"{STORAGE}/api/fs/get?path=" + urllib.parse.quote(path, safe="/")
+    raw = ""
+    for attempt in range(3):
+        try:
+            doc = json.loads(http_get(api))
+            if "object not found" in str(doc.get("message") or ""):
+                if missing_ok:
+                    return None
+                die(f"{label} 不存在")
+            raw = (doc.get("data") or {}).get("raw_url") or ""
+            if doc.get("code") == 200 and raw:
+                break
+            raise ValueError("unexpected AList response")
+        except Exception:
+            if attempt == 2:
+                die(f"读取 {label} 失败（已重试 3 次）")
+            time.sleep((attempt + 1) * 2)
+    for attempt in range(3):
+        try:
+            return json.loads(http_get(raw))
+        except Exception:
+            if attempt == 2:
+                die(f"{label} 内容损坏")
+            time.sleep((attempt + 1) * 2)
+    return None
 
 
 # ---------------------------------------------------------------- SSH / SCP
@@ -662,8 +702,137 @@ def build_manifest(artifacts, version, code, channel, notes, commit):
     }
 
 
+POLICY_FIELDS = ("schemaVersion", "minSupportedVersionCode")
+BETA_WINDOW = 3
+
+
+def read_policy_source(path=POLICY_FILE):
+    """读仓库里的 stable 策略源；beta 由发布流水线维护，不在源文件里。纯函数，单测直测。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as exc:
+        die(f"读取 {path} 失败：{exc}")
+    if not isinstance(doc, dict):
+        die(f"{path} 必须是 JSON 对象")
+    if any(not isinstance(doc.get(name), int) or isinstance(doc.get(name), bool) for name in POLICY_FIELDS):
+        die(f"{path} 的 {', '.join(POLICY_FIELDS)} 必须是整数")
+    if doc["schemaVersion"] != 1:
+        die(f"{path} 的 schemaVersion 必须是 1")
+    if not 0 <= doc["minSupportedVersionCode"] <= 99_999_999:
+        die(f"{path} 的 minSupportedVersionCode 超出范围")
+    return {"schemaVersion": 1, "minSupportedVersionCode": doc["minSupportedVersionCode"]}
+
+
+def validate_stable_floor(floor, stable_code):
+    if stable_code <= 0:
+        die("没有已发布的正式版，无法发布最低版本策略")
+    if floor > stable_code:
+        die(f"minSupportedVersionCode {floor} 高于最新正式版 {stable_code}")
+
+
+def validate_beta_floor(floor, beta_code):
+    if floor <= 0:
+        die("beta floor 必须是已发布的 beta 版本号")
+    if beta_code <= 0:
+        die("当前没有已发布的测试版，无法写入 beta floor")
+    if floor > beta_code:
+        die(f"beta floor {floor} 高于最新测试版 {beta_code}")
+
+
+def merge_beta_versions(new_code, previous_code, existing):
+    """新 beta 在前，去重，只留最近 3 个；floor 取最旧。纯函数，单测直测。"""
+    ordered = []
+    for value in [int(new_code), int(previous_code)] + [int(v) for v in (existing or [])]:
+        if value > 0 and value not in ordered:
+            ordered.append(value)
+    return ordered[:BETA_WINDOW]
+
+
+def policy_floor(versions):
+    return min(versions) if versions else 0
+
+
+def build_policy_doc(live, stable_floor, beta_floor, beta_versions):
+    """revision = 线上 + 1；beta 数组由发布方维护。纯函数，单测直测。"""
+    live = live if isinstance(live, dict) else {}
+    return {
+        "schemaVersion": 1,
+        "minSupportedVersionCode": int(stable_floor),
+        "betaMinSupportedVersionCode": int(beta_floor),
+        "betaVersions": [int(v) for v in (beta_versions or [])][:BETA_WINDOW],
+        "revision": int(live.get("revision") or 0) + 1,
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def publish_policy(doc):
+    tmp = os.path.join(runner_temp(), "policy.json")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    sign_manifest(tmp)
+    base = os.path.join(env("OPENLIST_STORAGE_DIR"), PROJECT)
+    remote = Remote()
+    try:
+        remote.run(f"mkdir -p {sh(base)}")
+        remote.scp(tmp, f"{base}/policy.json")
+        remote.scp(tmp + ".sig", f"{base}/policy.json.sig")
+        print(
+            f"policy.json: revision={doc['revision']} stable={doc['minSupportedVersionCode']} "
+            f"beta={doc['betaMinSupportedVersionCode']} versions={doc['betaVersions']}"
+        )
+    finally:
+        remote.close()
+        for leftover in (tmp, tmp + ".sig"):
+            try:
+                os.remove(leftover)
+            except FileNotFoundError:
+                pass
+
+
+def cmd_policy(args):
+    source = read_policy_source(args.file)
+    live = fetch_json_file(f"/{PROJECT}/policy.json", f"{PROJECT}/policy.json", missing_ok=True)
+    stable = fetch_version_json("stable")
+    validate_stable_floor(source["minSupportedVersionCode"], int((stable or {}).get("versionCode") or 0))
+    live = live if isinstance(live, dict) else {}
+    publish_policy(build_policy_doc(
+        live,
+        source["minSupportedVersionCode"],
+        int(live.get("betaMinSupportedVersionCode") or 0),
+        live.get("betaVersions") or [],
+    ))
+
+
+def cmd_policy_beta(args):
+    live = fetch_json_file(f"/{PROJECT}/policy.json", f"{PROJECT}/policy.json", missing_ok=True)
+    live = live if isinstance(live, dict) else {}
+    if args.previous == args.version_code:
+        print("同一版本重跑，跳过 beta 策略更新")
+        return
+    stable_floor = int(live.get("minSupportedVersionCode") or 0)
+    if stable_floor <= 0:
+        stable_floor = read_policy_source(args.file)["minSupportedVersionCode"]
+    beta = fetch_version_json("beta")
+    beta_code = int((beta or {}).get("versionCode") or 0)
+    versions = merge_beta_versions(args.version_code, args.previous, live.get("betaVersions"))
+    floor = policy_floor(versions)
+    validate_beta_floor(floor, beta_code)
+    publish_policy(build_policy_doc(live, stable_floor, floor, versions))
+
+
 def cmd_upload(args):
     code = args.version_code or version_code(args.version)
+    prev_code = 0
+    if args.channel == "beta":
+        prev = fetch_version_json("beta")
+        if prev:
+            prev_code = int(prev.get("versionCode") or 0)
+    write_output({
+        "channel": args.channel,
+        "beta_version_code": str(code),
+        "beta_prev_code": str(prev_code),
+    })
     base = os.path.join(env("OPENLIST_STORAGE_DIR"), PROJECT)
     version_dir = f"{base}/{args.channel}/{args.version}"
     keep = 2 if args.channel == "beta" else 3
@@ -995,6 +1164,16 @@ def main(argv=None):
     p.add_argument("--artifact-dir", default=".")
     p.add_argument("--artifact-prefix", default=PROJECT)
     p.set_defaults(func=cmd_upload)
+
+    p = sub.add_parser("policy", help="发布最低版本策略（stable）")
+    p.add_argument("--file", default=POLICY_FILE)
+    p.set_defaults(func=cmd_policy)
+
+    p = sub.add_parser("policy-beta", help="beta 发布后写 beta 门槛")
+    p.add_argument("--previous", type=int, required=True)
+    p.add_argument("--version-code", type=int, required=True)
+    p.add_argument("--file", default=POLICY_FILE)
+    p.set_defaults(func=cmd_policy_beta)
 
     p = sub.add_parser("rollback", help="通道回滚")
     p.add_argument("--channel", default="")
