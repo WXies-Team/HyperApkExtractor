@@ -23,22 +23,30 @@ defaults:
   run:
     shell: bash
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   release:
     runs-on: self-hosted
     timeout-minutes: 90
+    permissions:
+      contents: write
+    outputs:
+      channel: ${{ steps.ver.outputs.channel }}
+      beta_prev_code: ${{ steps.upload.outputs.beta_prev_code }}
+      beta_version_code: ${{ steps.upload.outputs.beta_version_code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Release script tests
+        run: python3 -m unittest discover -s ci -p 'test_*.py' -v
 
       - name: Decide release kind (VERSION bump)
         env:
@@ -46,6 +54,9 @@ jobs:
         run: python3 ci/release.py decide --before "$BEFORE"
 
       - name: Determine channel and version
+        id: ver
+        env:
+          SKIP_MONOTONIC_CHECK: '0'
         run: |
           set -Eeuo pipefail
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
@@ -56,6 +67,7 @@ jobs:
             CHANNEL=beta; TAG=""
           fi
           echo "channel=$CHANNEL tag=$TAG"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           python3 ci/release.py version --channel "$CHANNEL" --tag "$TAG"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
 
@@ -73,6 +85,7 @@ jobs:
         run: python3 ci/release.py prepare --kind tool --channel "$CHANNEL" --version "$VERSION_NAME" --version-code "$VERSION_CODE"
 
       - name: Upload to OpenList (signed version.json)
+        id: upload
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
@@ -106,3 +119,30 @@ jobs:
           gh release create "$VERSION_NAME" output/*.zip \
             --title "$VERSION_NAME" --notes-file release.md --verify-tag
           gh release edit "$VERSION_NAME" --latest
+
+  policy-beta:
+    needs: release
+    if: needs.release.outputs.channel == 'beta'
+    runs-on: self-hosted
+    timeout-minutes: 10
+    concurrency:
+      group: tool-policy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Publish beta floor
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SSH_PORT: ${{ vars.SSH_PORT || '22' }}
+          OPENLIST_STORAGE_DIR: ${{ secrets.SERVER_OPENLIST_DIR }}
+          UPDATER_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
+          BETA_PREV_CODE: ${{ needs.release.outputs.beta_prev_code }}
+          BETA_VERSION_CODE: ${{ needs.release.outputs.beta_version_code }}
+        run: python3 ci/release.py policy-beta --previous "$BETA_PREV_CODE" --version-code "$BETA_VERSION_CODE"
