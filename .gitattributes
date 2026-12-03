@@ -1,0 +1,47 @@
+# 换行符统一：仓库内一律 LF，显式声明二进制资源，避免被误判为文本而破坏
+* text=auto eol=lf
+
+# 脚本在 Linux runner 上必须是 LF
+*.sh    text eol=lf
+*.bash  text eol=lf
+*.zsh   text eol=lf
+*.py    text eol=lf
+*.go    text eol=lf
+
+# 仅 Windows 使用的脚本保持 CRLF
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# 二进制资源：不转换换行符、不生成 diff
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.webp  binary
+*.pdf   binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.otf   binary
+*.eot   binary
+*.zip   binary
+*.gz    binary
+*.tar   binary
+*.xdb   binary
+
+# 生成物 / 锁文件：折叠 diff，不计入语言统计
+*.min.js        -diff linguist-generated=true
+*.min.css       -diff linguist-generated=true
+*.map           -diff linguist-generated=true
+package-lock.json linguist-generated=true
+go.sum          linguist-generated=true
+
+# patch / diff 保留上游原始换行符
+*.patch -text
+*.diff  -text
+
+# 发布归档时排除开发配置
+.gitattributes export-ignore
+.gitignore     export-ignore
