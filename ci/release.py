@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """发版流水线统一入口（纯标准库；签名用 cryptography，SSH/构建用系统命令）。
 
-原来的 8 个 shell 脚本（determine-version / gen-changelog / prepare-release /
-pack-all / upload-openlist / sign-manifest / rollback-openlist / build-server /
+原来的 7 个 shell 脚本（determine-version / gen-changelog / prepare-release /
+pack-all / upload-openlist / sign-manifest / build-server /
 deploy-server）合并成一个带子命令的 CLI：同一套日志、同一套错误处理、同一份
 OpenList 协议实现，纯函数部分可单测。
 
@@ -13,7 +13,6 @@ OpenList 协议实现，纯函数部分可单测。
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
   policy         发布最低版本策略（读 ci/release-policy.json，签名上传 policy.json）
-  rollback       通道回滚（预检 → 备份 → 原子切换 → 外部验证 → 失败恢复 → 审计）
   server-build   Go 服务端测试 + 静态构建 + 打包 tar
   server-deploy  上传 tar → 原子切 symlink → supervisorctl → 健康检查 → 失败回滚
   artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
@@ -885,113 +884,6 @@ def cmd_upload(args):
         remote.close()
 
 
-# ---------------------------------------------------------------- 回滚
-
-ROLLBACK_SCRIPT = r"""
-set -Eeuo pipefail
-TARGET_DIR="$1"; ARCHIVE_DIR="$2"; TARGET_VERSION="$3"; DROP_VERSION="$4"
-DRY_RUN="$5"; PURGE="$6"; AUDIT_LOG="$7"; PRODUCT="$8"; CHANNEL="$9"
-SNAPDIR="$TARGET_DIR/$TARGET_VERSION"
-ARCHIVED="$ARCHIVE_DIR/$TARGET_VERSION"
-
-RESTORE_SRC=""
-if [ -d "$ARCHIVED" ]; then
-  RESTORE_SRC="$ARCHIVED"
-elif [ -f "$SNAPDIR/version.json" ] && [ -n "$(ls -A "$SNAPDIR"/*.apk "$SNAPDIR"/*.zip 2>/dev/null)" ]; then
-  RESTORE_SRC="$SNAPDIR"
-else
-  echo "::error::目标版本 $TARGET_VERSION 在归档与通道根均不存在或产物缺失，拒绝回滚"; exit 1
-fi
-test -f "$RESTORE_SRC/version.json" || { echo "::error::目标缺 version.json"; exit 1; }
-test -f "$RESTORE_SRC/README.md"   || { echo "::error::目标缺 README.md"; exit 1; }
-
-ARTIFACT=$(python3 -c 'import json,sys,re; d=json.load(open(sys.argv[1])); arts=d.get("artifacts",[]); n=arts[0].get("fileName","") if arts else ""; print(n if re.fullmatch(r"[0-9A-Za-z._-]+",n) else "")' "$RESTORE_SRC/version.json")
-[ -n "$ARTIFACT" ] || { echo "::error::version.json 的 artifacts[0].fileName 非法"; exit 1; }
-
-echo "[rollback] 目标来源: $RESTORE_SRC / 产物: $ARTIFACT"
-[ "$DRY_RUN" = "true" ] && { echo "[rollback] DRY RUN 预检通过，未修改"; exit 0; }
-
-BACKUP="$ARCHIVE_DIR/.rollback-backup-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$BACKUP"
-OLD_VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("versionName","?"))' "$TARGET_DIR/version.json" 2>/dev/null || echo '?')
-for f in version.json version.json.sig README.md; do [ -f "$TARGET_DIR/$f" ] && cp -p "$TARGET_DIR/$f" "$BACKUP/$f" || true; done
-
-restore_pointer() {
-  for f in version.json version.json.sig README.md; do [ -f "$BACKUP/$f" ] && mv -f "$BACKUP/$f" "$TARGET_DIR/$f" || true; done
-  echo "[rollback] 已恢复回滚前指针"
-}
-trap 'restore_pointer' ERR
-
-if [ "$RESTORE_SRC" = "$ARCHIVED" ]; then
-  rm -rf "$SNAPDIR" && mv "$ARCHIVED" "$SNAPDIR"
-fi
-for f in version.json version.json.sig README.md; do
-  [ -f "$SNAPDIR/$f" ] || continue
-  cp "$SNAPDIR/$f" "$TARGET_DIR/$f.tmp.$$" && mv -f "$TARGET_DIR/$f.tmp.$$" "$TARGET_DIR/$f"
-done
-trap - ERR
-
-URL="https://storage.horatio.cn/$PRODUCT/$CHANNEL/$TARGET_VERSION/$ARTIFACT"
-if ! curl -fsS --max-time 20 -o /dev/null "$URL"; then
-  echo "::error::切换后验证失败：下载链接不可用 $URL，已自动恢复指针"; restore_pointer; exit 1
-fi
-CURRENT_VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("versionName",""))' "$TARGET_DIR/version.json")
-[ "$CURRENT_VER" = "$TARGET_VERSION" ] || { echo "::error::指针版本不一致，已恢复"; restore_pointer; exit 1; }
-
-if [ -n "$DROP_VERSION" ] && [ "$DROP_VERSION" != "$TARGET_VERSION" ]; then
-  for loc in "$TARGET_DIR/$DROP_VERSION" "$ARCHIVE_DIR/$DROP_VERSION"; do
-    [ -e "$loc" ] || continue
-    if [ "$PURGE" = "true" ]; then
-      rm -rf "$loc"; echo "[rollback] 已彻底删除 $loc"
-    else
-      mkdir -p "$ARCHIVE_DIR/已撤回"; mv "$loc" "$ARCHIVE_DIR/已撤回/$(basename "$loc")-$(date -u +%Y%m%dT%H%M%SZ)"
-      echo "[rollback] 已归档撤回版本 $loc（未彻底删除）"
-    fi
-  done
-fi
-
-printf '%s\t%s\t%s\t%s->%s\tdrop=%s\tpurge=%s\n' \
-  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${GITHUB_ACTOR:-local}" "$CHANNEL" "$OLD_VER" "$TARGET_VERSION" "$DROP_VERSION" "$PURGE" >> "$AUDIT_LOG"
-echo "[rollback] 完成: $PRODUCT/$CHANNEL -> $TARGET_VERSION；审计已写入 $AUDIT_LOG"
-"""
-
-
-def cmd_rollback(args):
-    channel = args.channel or os.environ.get("CHANNEL", "")
-    target = args.target_version or os.environ.get("TARGET_VERSION", "")
-    drop = args.drop_version or os.environ.get("DROP_VERSION", "")
-    dry = "true" if args.dry_run else os.environ.get("DRY_RUN", "false")
-    purge = "true" if args.purge else os.environ.get("PURGE", "false")
-    confirm = args.confirm or os.environ.get("CONFIRM", "")
-    if channel not in ("beta", "stable"):
-        die(f"CHANNEL 必须是 beta 或 stable，收到: {channel}")
-    if not target:
-        die("TARGET_VERSION is required")
-    if not VERSION_RE.fullmatch(target):
-        die(f"TARGET_VERSION 格式非法: {target}")
-    if drop:
-        if not VERSION_RE.fullmatch(drop):
-            die(f"DROP_VERSION 格式非法: {drop}")
-        if drop == target:
-            die("DROP_VERSION 不能等于 TARGET_VERSION")
-        if confirm != "ROLLBACK":
-            die("删除版本需要 CONFIRM=ROLLBACK（防误删）")
-
-    known = known_hosts_for(env("SERVER_HOST"), os.environ.get("SSH_PORT", "22"))
-    remote = Remote(known_hosts=known)
-    try:
-        base = os.path.join(env("OPENLIST_STORAGE_DIR"), PROJECT)
-        target_dir = f"{base}/{channel}"
-        print(f"== [Rollback] product={PROJECT} channel={channel} target={target} dry_run={dry} ==")
-        remote.run_script(ROLLBACK_SCRIPT, [
-            target_dir, f"{target_dir}/以前的版本", target, drop, dry, purge,
-            f"{base}/rollback.log", PROJECT, channel,
-        ])
-        print("== [Rollback] 全部完成 ==")
-    finally:
-        remote.close()
-
-
 # ---------------------------------------------------------------- 服务端
 
 def cmd_server_build(_args):
@@ -1175,14 +1067,6 @@ def main(argv=None):
     p.add_argument("--file", default=POLICY_FILE)
     p.set_defaults(func=cmd_policy_beta)
 
-    p = sub.add_parser("rollback", help="通道回滚")
-    p.add_argument("--channel", default="")
-    p.add_argument("--target-version", default="")
-    p.add_argument("--drop-version", default="")
-    p.add_argument("--confirm", default="")
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--purge", action="store_true")
-    p.set_defaults(func=cmd_rollback)
 
     p = sub.add_parser("server-build", help="Go 服务端构建打包")
     p.set_defaults(func=cmd_server_build)
