@@ -17,6 +17,7 @@ on:
       - 'ci/**'
       - '.github/**'
       - 'scripts/**'
+      - 'VERSION'
   workflow_dispatch:
 
 defaults:
