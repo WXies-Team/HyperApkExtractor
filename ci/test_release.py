@@ -32,42 +32,42 @@ class GroupChangelogTest(unittest.TestCase):
         ))
         self.assertEqual(unmatched, [])
         self.assertEqual(lines, [
-            "新增", "- 支持批量导入",
-            "改进", "- 首页提速",
-            "修复", "- 修复断点续传",
-            "安全", "- 收紧签名校验",
+            "## 新增", "- 支持批量导入",
+            "## 改进", "- 首页提速",
+            "## 修复", "- 修复断点续传",
+            "## 安全", "- 收紧签名校验",
         ])
 
     def test_breaking_is_prefix_not_group(self):
         lines, _ = release.group_changelog(segments(("feat!: 移除旧版导入入口", "")))
-        self.assertEqual(lines, ["新增", "- 破坏性：移除旧版导入入口"])
+        self.assertEqual(lines, ["## 新增", "- 破坏性：移除旧版导入入口"])
 
     def test_breaking_footer_counts(self):
         lines, _ = release.group_changelog(segments(
             ("fix: 调整同步协议", "BREAKING CHANGE: 服务端需同步升级"),
         ))
-        self.assertEqual(lines, ["修复", "- 破坏性：调整同步协议"])
+        self.assertEqual(lines, ["## 修复", "- 破坏性：调整同步协议"])
 
     def test_security_fix_only_in_security_group(self):
         lines, _ = release.group_changelog(segments(
             ("fix(security): 修复 token 复用", ""),
         ))
-        self.assertEqual(lines, ["安全", "- 修复 token 复用"])
+        self.assertEqual(lines, ["## 安全", "- 修复 token 复用"])
 
     def test_empty_groups_omitted(self):
         lines, _ = release.group_changelog(segments(("fix: 只有一条修复", "")))
-        self.assertEqual(lines, ["修复", "- 只有一条修复"])
+        self.assertEqual(lines, ["## 修复", "- 只有一条修复"])
 
     def test_revert_type_goes_to_fix(self):
         lines, _ = release.group_changelog(segments(("revert: 回滚导入入口", "")))
-        self.assertEqual(lines, ["修复", "- 回滚导入入口"])
+        self.assertEqual(lines, ["## 修复", "- 回滚导入入口"])
 
     def test_auto_revert_gets_prefix(self):
         lines, unmatched = release.group_changelog(segments(
             ('Revert "feat: 支持批量导入"', "This reverts commit abc."),
         ))
         self.assertEqual(unmatched, [])
-        self.assertEqual(lines, ["修复", "- 回滚：支持批量导入"])
+        self.assertEqual(lines, ["## 修复", "- 回滚：支持批量导入"])
 
     def test_auto_revert_of_hidden_commit_is_hidden(self):
         lines, _ = release.group_changelog(segments(('Revert "docs: 补充说明"', "")))
@@ -109,11 +109,11 @@ class GroupChangelogTest(unittest.TestCase):
             ("feat: 支持导入 ✨ 历史数据 \U0001F680", ""),
             ("feat: 支持导入 ✨ 历史数据 \U0001F680", ""),
         ))
-        self.assertEqual(lines, ["新增", "- 支持导入 历史数据"])
+        self.assertEqual(lines, ["## 新增", "- 支持导入 历史数据"])
 
     def test_scope_dropped(self):
         lines, _ = release.group_changelog(segments(("feat(ui): 骨架屏", "")))
-        self.assertEqual(lines, ["新增", "- 骨架屏"])
+        self.assertEqual(lines, ["## 新增", "- 骨架屏"])
 
 
 class NotesTest(unittest.TestCase):
@@ -161,7 +161,7 @@ class NotesTest(unittest.TestCase):
         with unittest.mock.patch.object(release, "git_log", return_value=segments(("feat: 支持云端备份", ""))):
             text = release.generate_beta_notes("")
         self.assertEqual(text.splitlines()[0], "测试版自动构建")
-        self.assertIn("新增", text)
+        self.assertIn("## 新增", text)
         self.assertIn("- 支持云端备份", text)
 
     def test_beta_notes_without_user_visible_change(self):
@@ -175,8 +175,62 @@ class NotesTest(unittest.TestCase):
             fh.write("亮点\n\n## 修复\n- 修复闪退。\n")
         with unittest.mock.patch.object(release, "git_log", side_effect=AssertionError("stable 不该读 git log")):
             release.write_notes("stable", "1.0.4.0")
-        self.assertEqual(open("release.md", encoding="utf-8").read().strip(),
-                         "亮点\n\n## 修复\n- 修复闪退。")
+        with open("release.md", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "亮点\n\n## 修复\n- 修复闪退。")
+
+
+class ReplaceNotesTest(unittest.TestCase):
+    """回填只许换 notes：其余字段与签名边界不能被动到。"""
+
+    def doc(self):
+        return {
+            "schemaVersion": 2,
+            "versionName": "1.0.4.0",
+            "versionCode": 1000400,
+            "channel": "stable",
+            "publishedAt": "2026-12-08T00:53:16Z",
+            "commit": "ffaa95cc",
+            "notes": "新增\n- 旧文案",
+            "artifacts": [{"platform": "android-arm64-v8a", "sha256": "deadbeef"}],
+        }
+
+    def test_only_notes_changes(self):
+        before = self.doc()
+        after = release.replace_notes(before, "## 新增\n- 新文案\n")
+        self.assertEqual(after["notes"], "## 新增\n- 新文案")
+        self.assertEqual({k: v for k, v in after.items() if k != "notes"},
+                         {k: v for k, v in before.items() if k != "notes"})
+        self.assertEqual(list(after), list(before), "键顺序变了会破坏已签名字节的语义等价")
+        self.assertEqual(before["notes"], "新增\n- 旧文案", "不许就地改入参")
+
+    def test_empty_notes_rejected(self):
+        with self.assertRaises(SystemExit):
+            release.replace_notes(self.doc(), "  \n")
+
+    def test_other_schema_rejected(self):
+        doc = self.doc()
+        doc["schemaVersion"] = 3
+        with self.assertRaises(SystemExit):
+            release.replace_notes(doc, "文本")
+
+    def test_non_object_rejected(self):
+        with self.assertRaises(SystemExit):
+            release.replace_notes([1, 2], "文本")
+
+
+class PickVersionsTest(unittest.TestCase):
+    def test_only_four_segment_names_kept_and_sorted(self):
+        names = ["1.0.4.0", "README.md", "以前的版本", "1.0.10.0", "1.0.4.3", "version.json",
+                 "1.0.2.0", "docs", "", None]
+        self.assertEqual(release.pick_versions(names),
+                         ["1.0.2.0", "1.0.4.0", "1.0.4.3", "1.0.10.0"])
+
+    def test_non_version_names_rejected(self):
+        self.assertEqual(release.pick_versions(["1.0.4", "v1.0.4.0", "1.0.4.0-rc.1", "1.0.4.0.1"]), [])
+
+    def test_empty_is_empty(self):
+        self.assertEqual(release.pick_versions([]), [])
+        self.assertEqual(release.pick_versions(None), [])
 
 
 class CheckSubjectTest(unittest.TestCase):

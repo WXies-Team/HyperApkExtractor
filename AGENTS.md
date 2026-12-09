@@ -20,7 +20,7 @@ Python 3 命令行工具，下载 HyperOS ROM，从镜像取出并整理系统 A
 ## 领域规则
 
 - CI 依次跑 `decide` → `version` → `prepare` → `upload`；beta 的 `B` 取 1–99 并由服务端自增，基线是上一版 commit 与 tag 无关。
-- beta 发布说明纯自动生成，只出四组：`新增` / `改进` / `修复` / `安全`；破坏性用「破坏性：」前缀不另开组，空组省略，首行固定 `测试版自动构建`。
+- beta 发布说明纯自动生成，只出四组：`## 新增` / `## 改进` / `## 修复` / `## 安全`；破坏性用「破坏性：」前缀不另开组，空组省略，首行固定不带标题的 `测试版自动构建`。
 - stable 的发布说明只能来自 `releases/<VERSION>.md`（例 `releases/1.0.0.0.md`）：缺文件、空文件、首行写 Markdown 标题都在构建前失败，不回退到 `git log`。
 - 不建 `CHANGELOG.md`；GitHub Release 正文、App `version.json.notes`、storage README 三处同源，只有 GitHub 的标题来自 tag。
 - 四组全空时统一写 `本次更新修复了一些问题并优化了稳定性。`
