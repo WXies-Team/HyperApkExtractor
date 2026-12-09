@@ -14,7 +14,8 @@ OpenList 协议实现。
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
   server-build   Go 静态构建 + 打包 tar
-  server-deploy  备份上一版 → mv -T 换 bin/server → 重启 → 健康检查，不过则自动回滚（生产留 2 版）
+  server-deploy  装到空闲槽 → 确认已 bind → 切 ACTIVE → 优雅停旧槽（两槽 = 留 2 版）
+  server-rollback 把 ACTIVE 翻到另一槽，先起后停，端口不空
   artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
 """
 import argparse
@@ -963,30 +964,41 @@ def cmd_server_build(_args):
     print(f"== 产物 ==\n{out_tar} ({os.path.getsize(out_tar)} bytes)")
 
 
+def _slot_program(program, slot):
+    return program if slot == "a" else f"{program}B"
+
+
 def cmd_server_deploy(args):
+    """两槽无缝部署：装到空闲槽 → 确认它真的 bind 上 → 切 ACTIVE → 优雅停旧槽。
+
+    任何一步失败都不动正在服务的槽（新槽被停掉），所以「不切换」本身就是回滚。
+    依赖服务端的 SO_REUSEPORT：新旧进程能同时监听同一端口，内核分发新连接。
+    """
     tar_file = args.tar
     if not os.path.isfile(tar_file):
         die(f"tar 不存在: {tar_file}")
     base = env("BASE_DIR")
     app_port = os.environ.get("APP_PORT", "8866")
     program = os.environ.get("PROGRAM", PROJECT)
-    # 生产机的 supervisorctl 只在 aaPanel 的 pyenv 下，且是 root 私有的 0700 文件；
+    # 生产机的 supervisorctl 只在 aaPanel 的 pyenv 下（root 私有 0700），
     # 非交互 shell 的 PATH 里没有它，写裸 "supervisorctl" 必然 command not found。
     ctl = os.environ.get("SUPERVISORCTL", "/www/server/panel/pyenv/bin/supervisorctl")
     bin_dir = f"{base}/bin"
-    slot_prev = f"{bin_dir}/previous"
     staging = f"{bin_dir}/.staging"
-    binary = f"{bin_dir}/server"
-    log_base = f"/www/server/panel/plugin/supervisor/log/{program}"
     commit = out(["git", "rev-parse", "--short=8", "HEAD"]).strip()
     remote = Remote(key_name="deploy_key")
 
-    def ssh_out(command):
-        return out(["ssh", *remote.opts, remote.target, command])
+    def ask(command):
+        return out(["ssh", *remote.opts, remote.target, command]).strip()
+
+    def listeners():
+        n = ask(f"ss -Hlnt '( sport = :{app_port} )' | wc -l")
+        return int(n) if n.isdigit() else 0
 
     def healthy():
         return subprocess.run(["ssh", *remote.opts, remote.target,
-                               f"curl -fsS http://127.0.0.1:{app_port}/health"], capture_output=True).returncode == 0
+                               f"curl -fsS -m 3 http://127.0.0.1:{app_port}/health"],
+                              capture_output=True).returncode == 0
 
     def wait_healthy(rounds=15):
         for _ in range(rounds):
@@ -995,53 +1007,107 @@ def cmd_server_deploy(args):
             time.sleep(2)
         return False
 
-    def restart():
-        remote.run(ctl + " restart " + sh(program + ":*"))
-        remote.run(ctl + " status " + sh(program + ":*") + " || true")
+    def slot_of(name):
+        return (ask(f"cat {sh(bin_dir + '/ACTIVE')} 2>/dev/null || echo a") or "a").strip().lower()
 
     try:
-        print(f"== upload ({commit}) ==")
-        remote.run(f"mkdir -p {sh(staging)}")
+        active = slot_of(None)
+        if active not in ("a", "b"):
+            active = "a"
+        idle = "b" if active == "a" else "a"
+        idle_p = _slot_program(program, idle)
+        print(f"== install -> 槽 {idle}（当前 {active}，commit {commit}）==")
+        remote.run(f"mkdir -p {sh(staging)} {sh(bin_dir + '/a')} {sh(bin_dir + '/b')}")
         remote.scp(tar_file, f"{staging}/server.tar")
-        # 产物只有一个静态二进制（tar 里就 server/bin/server 一个文件），落到固定路径。
-        # 生产机是 Ubuntu 26.04：ln 已经换成 uutils coreutils，ln -sfn 是 unlink+create，
-        # 中间存在路径不存在的窗口；而 mv -T 仍是 GNU rename(2) 的原子替换。
-        # 所以这里不用 releases/+current symlink，全部靠 rename。
-        print("== unpack ==")
+        # tar 首层是 server/，strip 一层后二进制在 staging/bin/server。
+        # 用 mv -T 落到槽内：rename(2) 原子替换，也不会撞正在运行的 inode（ETXTBSY）。
         remote.run("set -e; cd " + sh(staging) + " && tar -xf server.tar --strip-components=1"
-                   " && rm -f server.tar && test -x bin/server")
-        print("== keep previous ==")
-        remote.run("set -e; mkdir -p " + sh(slot_prev) + "; rm -f " + sh(slot_prev + "/rejected")
-                   + "; { [ -f " + sh(binary) + " ] && cp -p " + sh(binary) + " " + sh(slot_prev + "/server") + " || true; }"
-                   + "; { [ -f " + sh(bin_dir + "/BUILD") + " ] && cp -p " + sh(bin_dir + "/BUILD") + " " + sh(slot_prev + "/BUILD") + " || true; }")
-        print("== install ==")
-        remote.run("mv -Tf " + sh(staging + "/bin/server") + " " + sh(binary)
-                   + " && chmod 755 " + sh(binary)
-                   + " && printf '%s\n' " + sh(commit) + " > " + sh(bin_dir + "/BUILD"))
-        print("== restart ==")
-        restart()
-        print("== health check ==")
+                   " && rm -f server.tar && test -x bin/server"
+                   " && mv -Tf bin/server " + sh(bin_dir + "/" + idle + "/server")
+                   + " && chmod 755 " + sh(bin_dir + "/" + idle + "/server")
+                   + " && printf '%s\\n' " + sh(commit) + " > " + sh(bin_dir + "/" + idle + "/BUILD"))
+        print(f"== start {idle_p} ==")
+        remote.run(ctl + " start " + sh(idle_p + ":*") + " || true")
+        ready = False
+        for _ in range(20):
+            if listeners() >= 2 and healthy():
+                ready = True
+                break
+            time.sleep(2)
+        if not ready:
+            remote.run(ctl + " status " + sh(idle_p + ":*") + " || true")
+            remote.run("tail -n 40 " + sh(f"/www/server/panel/plugin/supervisor/log/{idle_p}.err.log")
+                       + " 2>/dev/null || true")
+            remote.run(ctl + " stop " + sh(idle_p + ":*") + " || true")
+            die(f"新槽 {idle} 未就绪（{app_port} 上监听数 {listeners()}）——旧槽 {active} 继续服务，未切换")
+        print(f"== 切 ACTIVE -> {idle}，停旧槽 ==")
+        remote.run("printf '%s\\n' " + sh(idle) + " > " + sh(bin_dir + "/ACTIVE"))
+        remote.run(ctl + " stop " + sh(_slot_program(program, active) + ":*") + " || true")
         if not wait_healthy():
-            remote.run("tail -n 60 " + sh(log_base + ".err.log") + " 2>/dev/null || tail -n 60 " +
-                       sh(log_base + ".out.log") + " 2>/dev/null || true")
-            if ssh_out(f"test -f {sh(slot_prev + '/server')} && echo yes || echo no").strip() != "yes":
-                die(f"health check 未通过，且 {slot_prev}/server 不存在——没有上一版可回滚")
-            print("== rollback ==")
-            remote.run("set -e; mv -Tf " + sh(binary) + " " + sh(slot_prev + "/rejected")
-                       + " && mv -Tf " + sh(slot_prev + "/server") + " " + sh(binary)
-                       + " && { [ -f " + sh(slot_prev + "/BUILD") + " ] && mv -Tf " + sh(slot_prev + "/BUILD") + " " + sh(bin_dir + "/BUILD") + " || true; }")
-            restart()
-            if wait_healthy(10):
-                die(f"health check 未通过，已回滚到上一版（坏版本留在 {slot_prev}/rejected）")
-            die(f"health check 未通过，回滚后仍不健康——需要人工介入：{ctl} status {program}:*")
-        print(f"deployed: {binary} ({commit})  上一版留在 {slot_prev}/")
+            remote.run(ctl + " start " + sh(_slot_program(program, active) + ":*") + " || true")
+            remote.run("printf '%s\\n' " + sh(active) + " > " + sh(bin_dir + "/ACTIVE"))
+            die(f"切换后健康检查失败——已重新拉起旧槽 {active}")
+        print(f"deployed: 槽 {idle} 跑 {commit}；槽 {active} 留着上一版，可 server-rollback 无损切回")
     except subprocess.CalledProcessError as exc:
-        die(f"上传/安装/重启失败（{exc.returncode}）")
+        die(f"部署失败（{exc.returncode}）")
     finally:
         try:
             remote.run("rm -rf " + sh(staging))
         except Exception:
             pass
+        remote.close()
+
+
+def cmd_server_rollback(args):
+    """无缝回滚：先起另一个槽，确认它已 bind 且健康，再停当前槽。全程端口不空。"""
+    base = env("BASE_DIR")
+    app_port = os.environ.get("APP_PORT", "8866")
+    program = os.environ.get("PROGRAM", PROJECT)
+    ctl = os.environ.get("SUPERVISORCTL", "/www/server/panel/pyenv/bin/supervisorctl")
+    bin_dir = f"{base}/bin"
+    remote = Remote(key_name="deploy_key")
+
+    def ask(command):
+        return out(["ssh", *remote.opts, remote.target, command]).strip()
+
+    def listeners():
+        n = ask(f"ss -Hlnt '( sport = :{app_port} )' | wc -l")
+        return int(n) if n.isdigit() else 0
+
+    def healthy():
+        return subprocess.run(["ssh", *remote.opts, remote.target,
+                               f"curl -fsS -m 3 http://127.0.0.1:{app_port}/health"],
+                              capture_output=True).returncode == 0
+
+    try:
+        active = (ask(f"cat {sh(bin_dir + '/ACTIVE')} 2>/dev/null || echo a") or "a").strip().lower()
+        if active not in ("a", "b"):
+            active = "a"
+        target = "b" if active == "a" else "a"
+        target_p = _slot_program(program, target)
+        if not ask(f"test -x {sh(bin_dir + '/' + target + '/server')} && echo yes || echo no").startswith("yes"):
+            die(f"槽 {target} 没有可执行文件，无法回滚")
+        print(f"== 回滚 {active} -> {target} ==")
+        remote.run(ctl + " start " + sh(target_p + ":*") + " || true")
+        ready = False
+        for _ in range(20):
+            if listeners() >= 2 and healthy():
+                ready = True
+                break
+            time.sleep(2)
+        if not ready:
+            remote.run(ctl + " stop " + sh(target_p + ":*") + " || true")
+            die(f"目标槽 {target} 起不来——保持 {active} 不动")
+        remote.run("printf '%s\\n' " + sh(target) + " > " + sh(bin_dir + "/ACTIVE"))
+        remote.run(ctl + " stop " + sh(_slot_program(program, active) + ":*") + " || true")
+        if not healthy():
+            remote.run(ctl + " start " + sh(_slot_program(program, active) + ":*") + " || true")
+            remote.run("printf '%s\\n' " + sh(active) + " > " + sh(bin_dir + "/ACTIVE"))
+            die("回滚后仍不健康——已重新拉起原槽，需人工介入")
+        print(f"rolled back: 现在跑槽 {target}（{ask('cat ' + sh(bin_dir + '/' + target + '/BUILD') + ' 2>/dev/null')}）")
+    except subprocess.CalledProcessError as exc:
+        die(f"回滚失败（{exc.returncode}）")
+    finally:
         remote.close()
 
 
@@ -1103,6 +1169,9 @@ def main(argv=None):
     p = sub.add_parser("server-deploy", help="部署 server.tar")
     p.add_argument("tar")
     p.set_defaults(func=cmd_server_deploy)
+
+    p = sub.add_parser("server-rollback", help="把服务切回另一个槽（先起后停，不断服务）")
+    p.set_defaults(func=cmd_server_rollback)
 
     p = sub.add_parser("artifact-name", help="打印客户端产物名")
     p.add_argument("--version", required=True)
