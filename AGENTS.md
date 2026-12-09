@@ -34,7 +34,7 @@ Python 3 命令行工具，下载 HyperOS ROM，从镜像取出并整理系统 A
 
 ### 始终
 
-- 纯文档提交用 `docs:` 前缀，`paths-ignore` 会跳过发版；隐藏的 changelog 类型不要写进用户可见说明。
+- 纯文档提交用 `docs:` 前缀，`paths-ignore` 会跳过发版；被隐藏的提交类型不要写进发布说明。
 - `PLATFORMS` 表与上游资产名保持同步，`gh release download` 的模式按线上资产核对。
 
 ### 先问
