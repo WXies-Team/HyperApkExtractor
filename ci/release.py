@@ -687,14 +687,20 @@ def cmd_sync_notes(args):
                     skipped.append((version, "缺 commit 或推不出增量基线"))
                     continue
                 text = generate_beta_notes(prev, commit)
-            local = os.path.join(runner_temp(), f"sync-{version}.json")
-            with open(local, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(replace_notes(doc, text), ensure_ascii=False, indent=2) + "\n")
-            sign_manifest(local)
             readme = os.path.join(runner_temp(), f"sync-{version}.md")
             with open(readme, "w", encoding="utf-8") as fh:
                 fh.write(text.strip() + "\n")
             dest = folder.strip("/")
+            if doc.get("schemaVersion") != 2:
+                # 老 schema 的清单客户端根本不读（只接受 2），重签它没有意义还有风险；
+                # 但 README 是给人看的，照样修好，并明确说明清单没动。
+                remote.scp(readme, f"{dest}/README.md")
+                skipped.append((version, f"清单是 schemaVersion {doc.get('schemaVersion')}，只改 README"))
+                continue
+            local = os.path.join(runner_temp(), f"sync-{version}.json")
+            with open(local, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(replace_notes(doc, text), ensure_ascii=False, indent=2) + "\n")
+            sign_manifest(local)
             remote.scp(local, f"{dest}/version.json")
             remote.scp(local + ".sig", f"{dest}/version.json.sig")
             remote.scp(readme, f"{dest}/README.md")
@@ -713,8 +719,8 @@ def cmd_sync_notes(args):
                 except FileNotFoundError:
                     pass
     for version, why in skipped:
-        warning(f"跳过 {args.channel}/{version}：{why}")
-    print(f"回填完成 {len(done)} 个，跳过 {len(skipped)} 个")
+        warning(f"{args.channel}/{version} 未改清单：{why}")
+    print(f"重签清单 {len(done)} 个，未改清单 {len(skipped)} 个")
 
 
 def cmd_notes(args):
