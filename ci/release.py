@@ -7,9 +7,10 @@ deploy-server）合并成一个带子命令的 CLI：同一套日志、同一套
 OpenList 协议实现，纯函数部分可单测。
 
 子命令：
-  version        算 VERSION_NAME / VERSION_CODE（写 GITHUB_ENV）
-  changelog      生成 changelog.txt（六组、Changelog: skip、未分类 notice）
-  prepare        生成 changelog + release.md，然后构建产物
+  version        算 VERSION_NAME / VERSION_CODE（写 GITHUB_ENV，VERSION 文件是唯一真相源）
+  decide         判通道：VERSION 变更→stable，不变→beta，已发过→skip（不发 beta）
+  notes          生成 beta 的 release.md（四组、Changelog: skip、未分类 notice）
+  prepare        写 release.md（stable 只取 releases/<VERSION>.md），然后构建产物
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
   policy         发布最低版本策略（读 ci/release-policy.json，签名上传 policy.json）
@@ -58,8 +59,14 @@ HEADER_LIMIT = 100
 # 版本目录名是四段 X.Y.Z.B（stable 恒为 .0），也允许三段与预发布后缀。
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?")
 
-# 六组：破坏性变更/安全双归属（既进置顶组，也保留原语义），其余单归属。
-GROUPS = [("feat", "新增"), ("fix", "修复"), ("perf", "改进"), ("revert", "回滚")]
+# beta 纯自动只分四组：revert 归修复，安全条目只进安全组，破坏性用前缀不另开组。
+GROUPS = [("feat", "新增"), ("perf", "改进"), ("fix", "修复")]
+SECURITY_GROUP = "安全"
+BREAKING_PREFIX = "破坏性："
+REVERT_PREFIX = "回滚："
+BETA_HEADER = "测试版自动构建"
+EMPTY_NOTES = "本次更新修复了一些问题并优化了稳定性。"
+NOTES_DIR = "releases"
 HIDDEN = {"docs", "chore", "ci", "build", "refactor", "test", "style"}
 CARD_HTML = """<div style="max-width: 780px; margin: 0 auto; padding: 4px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
 <div style="text-align: center; margin: 16px 0 20px 0;">
@@ -304,9 +311,14 @@ def version_code(name):
 
 
 def read_version_file(path):
+    """VERSION 是四段 X.Y.Z.B，stable 的 B 恒为 0；beta 的 B 由服务端算，不写进文件。"""
     if not os.path.isfile(path):
-        die(f"缺少 {path}（内容应为 X.Y.Z，如 1.0.0）")
-    return "".join(open(path, encoding="utf-8").read().split())
+        die(f"缺少 {path}（内容应为 X.Y.Z.0，如 1.0.4.0）")
+    with open(path, encoding="utf-8") as fh:
+        version = "".join(fh.read().split())
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.0", version):
+        die(f"{path} 必须是四段 X.Y.Z.0（stable 的构建位固定 0），收到: {version}")
+    return version
 
 
 SKIP_RELEASE = re.compile(r"(?i)\[skip\s+release\]")
@@ -317,33 +329,36 @@ def has_skip_release(subject):
     return bool(SKIP_RELEASE.search(subject))
 
 
-def decide_release(changed, xyz, current_stable, tag_exists, skip_marker):
-    """VERSION 变更是否等于"现在发正式版"。纯函数，单测直测。"""
-    if skip_marker:
-        return False, "提交标题含 [skip release]"
-    if not changed:
-        return False, "VERSION 未变化"
-    if not re.fullmatch(r"\d+\.\d+\.\d+", xyz):
-        return False, f"VERSION 非法: {xyz}"
-    target = f"{xyz}.0"
+def decide_release(changed, version, current_stable, tag_exists, skip_marker):
+    """VERSION 变了就只能走 stable，绝不退化成 beta。纯函数，单测直测。
+
+    返回 (mode, detail)，mode 取 stable / beta / skip / invalid：
+      stable   VERSION 变更且高于当前 stable → 同一次提交自动发正式版。
+      beta     VERSION 没变，或标题写了 [skip release]（记账式升版）。
+      skip     VERSION 变了但已发过（tag 已存在或等于当前 stable）→ 整条流水线不跑。
+      invalid  VERSION 变了但格式非法或低于当前 stable → 失败关闭，不发 beta 掩盖错误。
+    """
+    if not changed or skip_marker:
+        return "beta", "提交标题含 [skip release]" if skip_marker else "VERSION 未变化"
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.0", version):
+        return "invalid", f"VERSION 必须是 X.Y.Z.0，收到: {version}"
     if tag_exists:
-        return False, f"tag {target} 已存在"
+        return "skip", f"tag {version} 已存在"
     if current_stable:
-        if current_stable == target:
-            return False, f"stable 已是 {target}"
-        if version_code(target) <= version_code(current_stable):
-            return False, f"{target} 不高于当前 stable {current_stable}"
-    return True, target
+        if current_stable == version:
+            return "skip", f"stable 已是 {version}"
+        if version_code(version) < version_code(current_stable):
+            return "invalid", f"{version} 低于当前 stable {current_stable}"
+    return "stable", version
 
 
 def cmd_decide(args):
-    """push 到 main 时判断本次是不是"改 VERSION → 发正式版"。"""
+    """push 到 main 时判断本次是 stable、beta，还是什么都不发。"""
     if os.environ.get("GITHUB_REF", "").startswith("refs/tags/"):
         print("tag push：通道由 ref 决定，decide 跳过")
-        write_env({"IS_RELEASE": "0", "RELEASE_TAG": ""})
+        write_env({"IS_RELEASE": "0", "RELEASE_TAG": "", "SKIP_PIPELINE": "0"})
         return
-    xyz = read_version_file(args.version_file)
-    target_tag = f"{xyz}.0"
+    version = read_version_file(args.version_file)
     head = args.sha or "HEAD"
     subject = out(["git", "log", "-1", "--format=%s", head])
     skip_marker = has_skip_release(subject)
@@ -356,18 +371,23 @@ def cmd_decide(args):
         ).returncode != 0
     current = fetch_version_name("stable") if changed else ""
     tag_exists = subprocess.run(
-        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{target_tag}"], capture_output=True
+        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{version}"], capture_output=True
     ).returncode == 0
-    is_release, reason = decide_release(changed, xyz, current, tag_exists, skip_marker)
+    mode, detail = decide_release(changed, version, current, tag_exists, skip_marker)
     if args.dry_run:
-        print(f"changed={changed} current_stable={current or '<none>'} -> "
-              f"{'RELEASE ' + reason if is_release else 'beta: ' + reason}")
+        print(f"changed={changed} current_stable={current or '<none>'} -> {mode} {detail}")
         return
-    if is_release:
-        notice(f"VERSION {xyz} → 发布正式版 {reason}")
+    if mode == "invalid":
+        die(f"VERSION 已变更但不能发正式版：{detail}")
+    if mode == "skip":
+        notice(f"VERSION 未带来新 stable（{detail}），本次不发布")
+    elif mode == "stable":
+        notice(f"VERSION {version} → 发布正式版 {detail}")
     else:
-        notice(f"本次不发正式版：{reason}")
-    write_env({"IS_RELEASE": "1" if is_release else "0", "RELEASE_TAG": reason if is_release else ""})
+        notice(f"本次发 beta：{detail}")
+    write_env({"IS_RELEASE": "1" if mode == "stable" else "0",
+               "RELEASE_TAG": detail if mode == "stable" else "",
+               "SKIP_PIPELINE": "1" if mode == "skip" else "0"})
 
 
 def cmd_version(args):
@@ -375,22 +395,26 @@ def cmd_version(args):
     if channel not in ("beta", "stable"):
         die(f"CHANNEL 必须是 beta 或 stable，收到: {channel}")
 
+    version = read_version_file(args.version_file)
+
     if channel == "stable":
         if not args.tag:
             die("stable 发版必须提供 git tag")
         if not re.fullmatch(r"\d+\.\d+\.\d+\.0", args.tag):
             die(f"stable tag 必须是 X.Y.Z.0，收到: {args.tag}")
+        if args.tag != version:
+            die(f"tag {args.tag} 与 VERSION {version} 不一致（VERSION 是唯一真相源）")
+        # 发布说明门禁必须早于构建：stable 的文案是人写的，不是 git log 倒出来的。
+        read_stable_notes(version)
         name = args.tag
         current = ""
     else:
-        xyz = read_version_file(args.version_file)
-        if not re.fullmatch(r"\d+\.\d+\.\d+", xyz):
-            die(f"{args.version_file} 必须是 X.Y.Z，收到: {xyz}")
+        base = version.rsplit(".", 1)[0]
         lock_path = os.path.join(tempfile.gettempdir(), f"{PROJECT}-beta-build.lock")
         with open(lock_path, "w", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             current = fetch_version_name("beta")
-            if current.startswith(xyz + "."):
+            if current.startswith(base + "."):
                 tail = current.rsplit(".", 1)[1]
                 if not tail.isdigit():
                     die(f"服务器当前 beta 版本第四位非法: {current}")
@@ -399,7 +423,7 @@ def cmd_version(args):
                 build = 1
         if not 1 <= build <= 99:
             die(f"BUILD 超出 1-99（当前 {build}）：请手动提升 {args.version_file} 的 PATCH 后重发")
-        name = f"{xyz}.{build}"
+        name = f"{base}.{build}"
 
     segments = name.split(".")
     if len(segments) != 4 or any(not s.isdigit() or int(s) > 99 for s in segments):
@@ -433,7 +457,10 @@ def clean_text(text):
 
 
 def parse_commit(segment):
-    """把一条提交解析成 (类型, 描述, 是否破坏性, 是否安全)，供分组与单测复用。"""
+    """把一条提交解析成 (类型, 描述, 是否破坏性, 是否安全)，供分组与单测复用。
+
+    revert 不是用户视角的分类，归到修复；其余非 feat/fix/perf 的类型进未分类提示。
+    """
     lines = segment.splitlines()
     subject = lines[0].strip() if lines else ""
     body = "\n".join(lines[1:])
@@ -441,24 +468,37 @@ def parse_commit(segment):
         return None
     auto = AUTO_REVERT.match(subject)
     if auto:
-        inner = auto.group(1)
-        match = CONVENTIONAL.match(inner)
-        return ("revert", match.group(4).strip() if match else inner, False, False)
+        # git 自动生成的 Revert "..." 标题里没有「已回滚」信号，补前缀；
+        # 手写的 revert: 类型由作者自己描述，原文进修复组。
+        parsed = parse_commit(auto.group(1))
+        if parsed is None:
+            return None
+        typ, text, breaking, security = parsed
+        if typ == "__unmatched__":
+            return ("fix", text, False, False)
+        return ("fix", REVERT_PREFIX + text, breaking, security)
     match = CONVENTIONAL.match(subject)
     if not match:
         return ("__unmatched__", subject, False, False)
     typ, scope, bang, desc = match.group(1), match.group(2) or "", match.group(3), match.group(4).strip()
     if typ in HIDDEN or (typ == "fix" and scope == "ci"):
         return None
+    if typ == "revert":
+        typ = "fix"
     breaking = bool(bang) or any(BREAKING_FOOTER.match(line) for line in lines[1:])
     security = typ == "fix" and (scope == "security" or re.search(r"CVE-\d+", body))
     return (typ, desc, breaking, security)
 
 
 def group_changelog(segments):
-    """返回 (输出行列表, 被跳过的未分类标题列表)。纯函数，单测直测。"""
+    """beta 自动文案：新增 / 改进 / 修复 / 安全 四组，空组省略。纯函数，单测直测。
+
+    破坏性变更不单独成组（在条目前加「破坏性：」），安全条目只进安全组，
+    避免同一条在两处重复。返回 (输出行列表, 被跳过的未分类标题列表)。
+    """
     buckets = {key: [] for key, _ in GROUPS}
-    breaking, security, unmatched = [], [], []
+    buckets["security"] = []
+    unmatched = []
     for segment in segments:
         parsed = parse_commit(segment)
         if parsed is None:
@@ -473,27 +513,21 @@ def group_changelog(segments):
         if typ not in buckets:
             unmatched.append(text)
             continue
-        buckets[typ].append(text)
         if is_breaking:
-            breaking.append(text)
-        if is_security:
-            security.append(text)
+            text = BREAKING_PREFIX + text
+        key = "security" if is_security else typ
+        if text not in buckets[key]:
+            buckets[key].append(text)
 
     def push(lines, label, items):
-        seen, picked = set(), []
-        for item in items:
-            if item not in seen:
-                seen.add(item)
-                picked.append(item)
-        if picked:
+        if items:
             lines.append(label)
-            lines.extend("- " + item for item in picked)
+            lines.extend("- " + item for item in items)
 
     lines = []
-    push(lines, "破坏性变更", breaking)
-    push(lines, "安全", security)
     for key, label in GROUPS:
         push(lines, label, buckets[key])
+    push(lines, SECURITY_GROUP, buckets["security"])
     return lines, unmatched
 
 
@@ -507,21 +541,63 @@ def git_log(prev_commit):
     return [s.strip() for s in raw.split("\0") if s.strip()]
 
 
-def write_changelog(prev_commit, path):
+def notes_path(version):
+    return os.path.join(NOTES_DIR, f"{version}.md")
+
+
+def read_stable_notes(version):
+    """stable 的发布说明只能来自 releases/<VERSION>.md；缺文件、空文件、写了标题都失败关闭。
+
+    不允许回退到 git log：静默生成一份提交列表，等于把「人工整理」这个门禁删掉。
+    首行是 Markdown 标题也会被拒——GitHub Release 的标题来自 tag，App 的首行是亮点句。
+    """
+    path = notes_path(version)
+    if not os.path.isfile(path):
+        die(f"stable 缺发布说明：{path}（按用户影响改写后与 VERSION 同一次提交）")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read().strip()
+    if not text:
+        die(f"stable 发布说明为空：{path}")
+    if text.startswith("#"):
+        die(f"stable 发布说明不要写标题：{path} 首行是 Markdown 标题")
+    return text
+
+
+def generate_beta_notes(prev_commit):
+    """beta 纯自动：只出四组，不写需要人判断的测试重点、已知问题、升级说明。"""
     lines, unmatched = group_changelog(git_log(prev_commit))
     if unmatched:
         head = "；".join(unmatched[:5])
         notice(f"跳过 {len(unmatched)} 条未分类提交：{head}")
-    if not lines:
-        lines = ["本次更新未附带更新说明"]
-        notice("区间无用户可见变更，使用中性兜底文案")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines))
-    print(f"changelog 已生成: {path} ({len(lines)} 行)")
+    out_lines = [BETA_HEADER, ""]
+    if lines:
+        out_lines.extend(lines)
+    else:
+        notice("区间无用户可见变更，使用统一兜底文案")
+        out_lines.append(EMPTY_NOTES)
+    return "\n".join(out_lines)
 
 
-def cmd_changelog(args):
-    write_changelog(args.prev_commit or "", args.out)
+def write_notes(channel, version, prev_commit=None):
+    """release.md 是流水线唯一的公开正文：stable 取人工文件，beta 纯自动生成。"""
+    if channel == "stable":
+        text = read_stable_notes(version)
+    else:
+        text = generate_beta_notes(fetch_prev_commit("beta") if prev_commit is None else prev_commit)
+    with open("release.md", "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+    print(f"release.md 就绪: channel={channel} version={version} ({len(text.splitlines())} 行)")
+    return text
+
+
+def cmd_notes(args):
+    if args.channel == "stable":
+        text = read_stable_notes(args.version)
+    else:
+        text = generate_beta_notes(args.prev_commit or fetch_prev_commit("beta"))
+    with open(args.out, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+    print(f"发布说明已生成: {args.out} ({len(text.splitlines())} 行, channel={args.channel})")
 
 
 # ---------------------------------------------------------------- 构建
@@ -604,9 +680,7 @@ def cmd_pack(args):
 
 
 def cmd_prepare(args):
-    prev = fetch_prev_commit(args.channel)
-    write_changelog(prev, "changelog.txt")
-    shutil.copyfile("changelog.txt", "release.md")
+    write_notes(args.channel, args.version)
     if args.kind == "app":
         build_app(args.version, args.version_code)
     else:
@@ -848,12 +922,15 @@ def cmd_upload(args):
             remote.scp(path, version_dir + "/")
         print(f"上传产物 {len(artifacts)} 个")
 
-        if os.path.isfile("release.md"):
-            remote.scp("release.md", version_dir + "/README.md")
-            remote.scp("release.md", f"{base}/{args.channel}/README.md")
-
         print("== [OpenList] 生成并签名 version.json ==")
-        notes = open("changelog.txt", encoding="utf-8").read() if os.path.isfile("changelog.txt") else ""
+        if not os.path.isfile("release.md"):
+            die("release.md 缺失：README、GitHub Release 与 version.json.notes 必须同源")
+        with open("release.md", encoding="utf-8") as fh:
+            notes = fh.read().strip()
+        if not notes:
+            die("release.md 为空：README、GitHub Release 与 version.json.notes 必须同源")
+        remote.scp("release.md", version_dir + "/README.md")
+        remote.scp("release.md", f"{base}/{args.channel}/README.md")
         manifest = build_manifest(artifacts, args.version, code, args.channel,
                                   notes, env("GITHUB_SHA", required=False))
         tmp = os.path.join(runner_temp(), "version.json")
@@ -1026,19 +1103,21 @@ def main(argv=None):
     p.add_argument("--tag", default="")
     p.set_defaults(func=cmd_version)
 
-    p = sub.add_parser("decide", help="判断本次 push 是否发正式版（VERSION 变更）")
+    p = sub.add_parser("decide", help="判通道：VERSION 变更→stable，不变→beta，已发过→skip")
     p.add_argument("--before", default="", help="push 前的 SHA（github.event.before）")
     p.add_argument("--sha", default="", help="本次 SHA（默认 HEAD）")
     p.add_argument("--version-file", default="VERSION")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_decide)
 
-    p = sub.add_parser("changelog", help="生成 changelog.txt")
+    p = sub.add_parser("notes", help="生成 beta 发布说明（stable 只能取 releases/<VERSION>.md）")
+    p.add_argument("--channel", default="beta", choices=["beta", "stable"])
+    p.add_argument("--version", default="", help="stable 必填：用于定位 releases/<VERSION>.md")
     p.add_argument("--prev-commit", default="")
-    p.add_argument("--out", default="changelog.txt")
-    p.set_defaults(func=cmd_changelog)
+    p.add_argument("--out", default="release.md")
+    p.set_defaults(func=cmd_notes)
 
-    p = sub.add_parser("prepare", help="生成 changelog/release.md 并构建")
+    p = sub.add_parser("prepare", help="生成 release.md 并构建")
     p.add_argument("--kind", choices=["app", "tool"], required=True)
     p.add_argument("--channel", required=True)
     p.add_argument("--version", required=True)

@@ -1,15 +1,17 @@
 name: release
 
 # Analysis-Tool 自建发版（无 semantic-release）：
-#   - push 到 main     -> beta（VERSION 文件 + BUILD+1，不发 GitHub Release）
-#   - push tag X.Y.Z.0 -> stable（取 tag，发 GitHub Release 并设 latest）
+#   - push 到 main     -> VERSION 没变出 beta（X.Y.Z + 服务器 BUILD+1，不发 GitHub Release）
+#                        -> VERSION 变了出 stable（同 run 建 tag + Release），不退化成 beta
+#   - push tag X.Y.Z.0 -> stable（取 tag，必须与 VERSION 一致）
+# VERSION 是四段 X.Y.Z.B 的唯一版本源；stable 的发布说明只能来自 releases/<VERSION>.md，缺文件在构建前失败。
 on:
   push:
     branches: [main]
     tags: ['*.*.*.0']
-    # 只改文档 / 发版基础设施（VERSION、ci/、.github/、scripts/）不发 beta：
-    # GitHub 只在「本次推送的所有改动文件都命中 patterns」时跳过；夹带代码改动照常发版。
-    # tag 推送不受 paths-ignore 影响，stable 始终发布。
+    # 只改文档 / 发版基础设施不发 beta：GitHub 只在「本次推送的所有改动文件都命中 patterns」时跳过。
+    # VERSION 不在忽略列表里——改了 VERSION 的推送就是要发版：够格走 stable，
+    # 已发过则整条流水线跳过（decide 判 skip），绝不退化成 beta。tag 推送不受 paths 影响。
     paths-ignore:
       - '*.md'
       - '**/*.md'
@@ -17,7 +19,6 @@ on:
       - 'ci/**'
       - '.github/**'
       - 'scripts/**'
-      - 'VERSION'
   workflow_dispatch:
 
 defaults:
@@ -60,6 +61,12 @@ jobs:
           SKIP_MONOTONIC_CHECK: '0'
         run: |
           set -Eeuo pipefail
+          if [ "${SKIP_PIPELINE:-0}" = "1" ]; then
+            echo "VERSION 已变更但不产生新 stable，跳过构建与发布"
+            echo "channel=skip" >> "$GITHUB_OUTPUT"
+            echo "SKIP_PIPELINE=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             CHANNEL=stable; TAG="$GITHUB_REF_NAME"
           elif [ "${IS_RELEASE:-0}" = "1" ]; then
@@ -71,21 +78,25 @@ jobs:
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           python3 ci/release.py version --channel "$CHANNEL" --tag "$TAG"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "SKIP_PIPELINE=0" >> "$GITHUB_ENV"
 
       # 干净源码副本供打包（release.py pack 从 ./repo 取源码）
       - name: Checkout source for packaging
+        if: env.SKIP_PIPELINE != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repo
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Prepare (changelog + pack 8 platforms)
+      - name: Prepare (release notes + pack 8 platforms)
+        if: env.SKIP_PIPELINE != '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 ci/release.py prepare --kind tool --channel "$CHANNEL" --version "$VERSION_NAME" --version-code "$VERSION_CODE"
 
       - name: Upload to OpenList (signed version.json)
+        if: env.SKIP_PIPELINE != '1'
         id: upload
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}

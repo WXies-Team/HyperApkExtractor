@@ -18,39 +18,60 @@ def segments(*items):
 
 
 class GroupChangelogTest(unittest.TestCase):
+    """beta 纯自动文案：只有四组，破坏性用前缀，安全条目不重复出现在修复。"""
+
     def setUp(self):
         release.PROJECT = "CalorieDiary"
 
-    def test_six_groups_in_order(self):
+    def test_four_groups_in_order(self):
         lines, unmatched = release.group_changelog(segments(
-            ("feat: 支持批量导入", ""),
             ("fix: 修复断点续传", ""),
+            ("feat: 支持批量导入", ""),
+            ("fix(security): 收紧签名校验", "CVE-2026-0001"),
             ("perf: 首页提速", ""),
-            ("revert: 回滚导入入口", ""),
         ))
         self.assertEqual(unmatched, [])
         self.assertEqual(lines, [
             "新增", "- 支持批量导入",
-            "修复", "- 修复断点续传",
             "改进", "- 首页提速",
-            "回滚", "- 回滚导入入口",
+            "修复", "- 修复断点续传",
+            "安全", "- 收紧签名校验",
         ])
 
-    def test_breaking_is_top_group_and_keeps_type(self):
+    def test_breaking_is_prefix_not_group(self):
         lines, _ = release.group_changelog(segments(("feat!: 移除旧版导入入口", "")))
-        self.assertEqual(lines, ["破坏性变更", "- 移除旧版导入入口", "新增", "- 移除旧版导入入口"])
+        self.assertEqual(lines, ["新增", "- 破坏性：移除旧版导入入口"])
 
     def test_breaking_footer_counts(self):
         lines, _ = release.group_changelog(segments(
             ("fix: 调整同步协议", "BREAKING CHANGE: 服务端需同步升级"),
         ))
-        self.assertEqual(lines[:2], ["破坏性变更", "- 调整同步协议"])
+        self.assertEqual(lines, ["修复", "- 破坏性：调整同步协议"])
 
-    def test_security_scope_is_top_group_and_fix(self):
+    def test_security_fix_only_in_security_group(self):
         lines, _ = release.group_changelog(segments(
-            ("fix(security): 修复 token 复用", "CVE-2026-0001"),
+            ("fix(security): 修复 token 复用", ""),
         ))
-        self.assertEqual(lines, ["安全", "- 修复 token 复用", "修复", "- 修复 token 复用"])
+        self.assertEqual(lines, ["安全", "- 修复 token 复用"])
+
+    def test_empty_groups_omitted(self):
+        lines, _ = release.group_changelog(segments(("fix: 只有一条修复", "")))
+        self.assertEqual(lines, ["修复", "- 只有一条修复"])
+
+    def test_revert_type_goes_to_fix(self):
+        lines, _ = release.group_changelog(segments(("revert: 回滚导入入口", "")))
+        self.assertEqual(lines, ["修复", "- 回滚导入入口"])
+
+    def test_auto_revert_gets_prefix(self):
+        lines, unmatched = release.group_changelog(segments(
+            ('Revert "feat: 支持批量导入"', "This reverts commit abc."),
+        ))
+        self.assertEqual(unmatched, [])
+        self.assertEqual(lines, ["修复", "- 回滚：支持批量导入"])
+
+    def test_auto_revert_of_hidden_commit_is_hidden(self):
+        lines, _ = release.group_changelog(segments(('Revert "docs: 补充说明"', "")))
+        self.assertEqual(lines, [])
 
     def test_hidden_types_and_fix_ci(self):
         lines, unmatched = release.group_changelog(segments(
@@ -83,23 +104,79 @@ class GroupChangelogTest(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(len(unmatched), 3)
 
-    def test_auto_revert_title_is_revert_group(self):
-        lines, unmatched = release.group_changelog(segments(
-            ('Revert "fix(ci): changelog 区间基准"', "This reverts commit abc."),
-        ))
-        self.assertEqual(unmatched, [])
-        self.assertEqual(lines, ["回滚", "- changelog 区间基准"])
-
     def test_emoji_stripped_and_deduped(self):
         lines, _ = release.group_changelog(segments(
-            ("feat: 支持导入 \u2728 历史数据 \U0001F680", ""),
-            ("feat: 支持导入 \u2728 历史数据 \U0001F680", ""),
+            ("feat: 支持导入 ✨ 历史数据 \U0001F680", ""),
+            ("feat: 支持导入 ✨ 历史数据 \U0001F680", ""),
         ))
         self.assertEqual(lines, ["新增", "- 支持导入 历史数据"])
 
     def test_scope_dropped(self):
         lines, _ = release.group_changelog(segments(("feat(ui): 骨架屏", "")))
         self.assertEqual(lines, ["新增", "- 骨架屏"])
+
+
+class NotesTest(unittest.TestCase):
+    """stable 只能取 releases/<VERSION>.md；beta 纯自动，两者都不许留空。"""
+
+    def setUp(self):
+        release.PROJECT = "CalorieDiary"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        self.tmp.cleanup()
+
+    def test_notes_path_uses_four_segment_version(self):
+        self.assertEqual(release.notes_path("1.0.4.0"), os.path.join("releases", "1.0.4.0.md"))
+
+    def test_missing_file_fails_closed(self):
+        with self.assertRaises(SystemExit):
+            release.read_stable_notes("1.0.4.0")
+
+    def test_empty_file_fails_closed(self):
+        os.makedirs("releases")
+        with open("releases/1.0.4.0.md", "w", encoding="utf-8") as fh:
+            fh.write("  \n")
+        with self.assertRaises(SystemExit):
+            release.read_stable_notes("1.0.4.0")
+
+    def test_markdown_title_rejected(self):
+        os.makedirs("releases")
+        with open("releases/1.0.4.0.md", "w", encoding="utf-8") as fh:
+            fh.write("# CalorieDiary 1.0.4.0\n\n亮点\n")
+        with self.assertRaises(SystemExit):
+            release.read_stable_notes("1.0.4.0")
+
+    def test_curated_notes_pass_through_verbatim(self):
+        os.makedirs("releases")
+        body = "亮点一句。\n\n## 新增\n- 提醒支持云端备份。"
+        with open("releases/1.0.4.0.md", "w", encoding="utf-8") as fh:
+            fh.write(body + "\n")
+        self.assertEqual(release.read_stable_notes("1.0.4.0"), body)
+
+    def test_beta_notes_start_with_channel_header(self):
+        with unittest.mock.patch.object(release, "git_log", return_value=segments(("feat: 支持云端备份", ""))):
+            text = release.generate_beta_notes("")
+        self.assertEqual(text.splitlines()[0], "测试版自动构建")
+        self.assertIn("新增", text)
+        self.assertIn("- 支持云端备份", text)
+
+    def test_beta_notes_without_user_visible_change(self):
+        with unittest.mock.patch.object(release, "git_log", return_value=segments(("docs: 只改文档", ""))):
+            text = release.generate_beta_notes("")
+        self.assertEqual(text, "测试版自动构建\n\n" + release.EMPTY_NOTES)
+
+    def test_write_notes_stable_does_not_read_git(self):
+        os.makedirs("releases")
+        with open("releases/1.0.4.0.md", "w", encoding="utf-8") as fh:
+            fh.write("亮点\n\n## 修复\n- 修复闪退。\n")
+        with unittest.mock.patch.object(release, "git_log", side_effect=AssertionError("stable 不该读 git log")):
+            release.write_notes("stable", "1.0.4.0")
+        self.assertEqual(open("release.md", encoding="utf-8").read().strip(),
+                         "亮点\n\n## 修复\n- 修复闪退。")
 
 
 class CheckSubjectTest(unittest.TestCase):
@@ -329,33 +406,33 @@ class SkipMarkerTest(unittest.TestCase):
 
 class DecideReleaseTest(unittest.TestCase):
     def test_version_untouched_is_beta(self):
-        ok, reason = release.decide_release(False, "1.0.1", "", False, False)
-        self.assertFalse(ok)
-        self.assertIn("未变化", reason)
+        mode, _ = release.decide_release(False, "1.0.4.0", "", False, False)
+        self.assertEqual(mode, "beta")
 
-    def test_version_bump_releases_next_patch(self):
-        ok, reason = release.decide_release(True, "1.0.1", "1.0.0.0", False, False)
-        self.assertTrue(ok)
-        self.assertEqual(reason, "1.0.1.0")
+    def test_version_bump_is_stable(self):
+        mode, tag = release.decide_release(True, "1.0.5.0", "1.0.4.0", False, False)
+        self.assertEqual(mode, "stable")
+        self.assertEqual(tag, "1.0.5.0")
 
     def test_skip_marker_wins(self):
-        ok, reason = release.decide_release(True, "1.0.1", "1.0.0.0", False, True)
-        self.assertFalse(ok)
-        self.assertIn("[skip release]", reason)
+        mode, _ = release.decide_release(True, "1.0.5.0", "1.0.4.0", False, True)
+        self.assertEqual(mode, "beta")
 
-    def test_existing_tag_blocks(self):
-        ok, _ = release.decide_release(True, "1.0.1", "1.0.0.0", True, False)
-        self.assertFalse(ok)
+    def test_existing_tag_skips(self):
+        mode, _ = release.decide_release(True, "1.0.5.0", "1.0.4.0", True, False)
+        self.assertEqual(mode, "skip")
 
-    def test_not_above_current_stable_blocks(self):
-        ok, reason = release.decide_release(True, "1.0.0", "1.0.2.0", False, False)
-        self.assertFalse(ok)
-        self.assertIn("不高于", reason)
+    def test_same_version_skips(self):
+        mode, _ = release.decide_release(True, "1.0.4.0", "1.0.4.0", False, False)
+        self.assertEqual(mode, "skip")
 
-    def test_same_version_blocks(self):
-        ok, reason = release.decide_release(True, "1.0.2", "1.0.2.0", False, False)
-        self.assertFalse(ok)
-        self.assertIn("已是", reason)
+    def test_lower_version_is_invalid(self):
+        mode, _ = release.decide_release(True, "1.0.2.0", "1.0.4.0", False, False)
+        self.assertEqual(mode, "invalid")
+
+    def test_three_segment_version_is_invalid(self):
+        mode, _ = release.decide_release(True, "1.0.5", "1.0.4.0", False, False)
+        self.assertEqual(mode, "invalid")
 
 
 class VersionPatternTest(unittest.TestCase):
@@ -372,6 +449,31 @@ class VersionCodeTest(unittest.TestCase):
     def test_formula(self):
         self.assertEqual(release.version_code("1.0.2.0"), 1_000_200)
         self.assertEqual(release.version_code("1.2.34.99"), 1_020_000 + 3_400 + 99)
+
+
+class ReadVersionFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, body):
+        path = os.path.join(self.tmp.name, "VERSION")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        return path
+
+    def test_four_segment_zero_build_accepted(self):
+        self.assertEqual(release.read_version_file(self._write("1.0.4.0\n")), "1.0.4.0")
+
+    def test_three_segment_rejected(self):
+        with self.assertRaises(SystemExit):
+            release.read_version_file(self._write("1.0.4"))
+
+    def test_nonzero_build_rejected(self):
+        with self.assertRaises(SystemExit):
+            release.read_version_file(self._write("1.0.4.7"))
 
 
 if __name__ == "__main__":
