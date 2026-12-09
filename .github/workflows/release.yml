@@ -37,10 +37,6 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: write
-    outputs:
-      channel: ${{ steps.ver.outputs.channel }}
-      beta_prev_code: ${{ steps.upload.outputs.beta_prev_code }}
-      beta_version_code: ${{ steps.upload.outputs.beta_version_code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,8 +50,6 @@ jobs:
 
       - name: Determine channel and version
         id: ver
-        env:
-          SKIP_MONOTONIC_CHECK: '0'
         run: |
           set -Eeuo pipefail
           if [ "${SKIP_PIPELINE:-0}" = "1" ]; then
@@ -66,8 +60,6 @@ jobs:
           fi
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             CHANNEL=stable; TAG="$GITHUB_REF_NAME"
-          elif [ "${IS_RELEASE:-0}" = "1" ]; then
-            CHANNEL=stable; TAG="$RELEASE_TAG"
           else
             CHANNEL=beta; TAG=""
           fi
@@ -90,7 +82,7 @@ jobs:
         if: env.SKIP_PIPELINE != '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 ci/release.py prepare --kind tool --channel "$CHANNEL" --version "$VERSION_NAME" --version-code "$VERSION_CODE"
+        run: python3 ci/release.py prepare --channel "$CHANNEL" --version "$VERSION_NAME" --version-code "$VERSION_CODE"
 
       - name: Upload to OpenList (signed version.json)
         if: env.SKIP_PIPELINE != '1'
@@ -104,6 +96,22 @@ jobs:
           UPDATER_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
           ARTIFACT_DIR: output
         run: python3 ci/release.py upload --channel "$CHANNEL" --version "$VERSION_NAME" --version-code "$VERSION_CODE" --artifact-dir output
+
+      # 原本这里挂着一个独立的下游 job：多一次 checkout、多一次 runner 排队。
+      # flock 保住原来的串行语义——同机上多个仓不会同时改 policy.json。
+      - name: Publish beta floor
+        if: env.CHANNEL == 'beta'
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SSH_PORT: ${{ vars.SSH_PORT || '22' }}
+          OPENLIST_STORAGE_DIR: ${{ secrets.SERVER_OPENLIST_DIR }}
+          UPDATER_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
+        run: |
+          flock /tmp/horatio-tool-policy -c 'python3 ci/release.py policy-beta \
+            --previous "${{ steps.upload.outputs.beta_prev_code }}" \
+            --version-code "${{ steps.upload.outputs.beta_version_code }}"'
 
       - name: Tag the release commit (auto stable only)
         if: env.CHANNEL == 'stable' && !startsWith(github.ref, 'refs/tags/')
@@ -128,30 +136,3 @@ jobs:
           gh release create "$VERSION_NAME" output/*.zip \
             --title "$VERSION_NAME" --notes-file release.md --verify-tag
           gh release edit "$VERSION_NAME" --latest
-
-  policy-beta:
-    needs: release
-    if: needs.release.outputs.channel == 'beta'
-    runs-on: self-hosted
-    timeout-minutes: 10
-    concurrency:
-      group: tool-policy
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Publish beta floor
-        env:
-          SERVER_HOST: ${{ secrets.SERVER_HOST }}
-          SERVER_USER: ${{ secrets.SERVER_USER }}
-          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
-          SSH_PORT: ${{ vars.SSH_PORT || '22' }}
-          OPENLIST_STORAGE_DIR: ${{ secrets.SERVER_OPENLIST_DIR }}
-          UPDATER_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
-          BETA_PREV_CODE: ${{ needs.release.outputs.beta_prev_code }}
-          BETA_VERSION_CODE: ${{ needs.release.outputs.beta_version_code }}
-        run: python3 ci/release.py policy-beta --previous "$BETA_PREV_CODE" --version-code "$BETA_VERSION_CODE"

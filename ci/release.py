@@ -13,10 +13,6 @@ OpenList 协议实现。
   prepare        写 release.md（stable 只取 releases/<VERSION>.md），然后构建产物
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
-  server-build   Go 静态构建 + 打包 tar
-  server-deploy  装到空闲槽 → 确认已 bind → 切 ACTIVE → 优雅停旧槽（两槽 = 留 2 版）
-  server-rollback 把 ACTIVE 翻到另一槽，先起后停，端口不空
-  artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
 """
 import argparse
 import base64
@@ -36,10 +32,8 @@ import urllib.parse
 import urllib.request
 
 PROJECT = "HyperApkExtractor"
-PRODUCT_CN = "HyperOS"
 STORAGE = "https://storage.horatio.cn"
 POLICY_FILE = "ci/release-policy.json"
-APK_NAME_SUFFIX = "android-arm64-v8a"
 # 平台词形是白名单：旧的 `-android-arm64-release` 之类不能静默混进清单。
 ALLOWED_PLATFORMS = {
     "android-arm64-v8a", "android-x86_64",
@@ -53,9 +47,6 @@ AUTO_REVERT = re.compile(r'^Revert "(.*)"$')
 BREAKING_FOOTER = re.compile(r"^BREAKING(?: |-)CHANGE:")
 SKIP_TRAILER = re.compile(r"^\s*changelog\s*:\s*skip\s*$", re.IGNORECASE)
 SKIP_SUBJECT = re.compile(r"\[skip changelog\]", re.IGNORECASE)
-# 版本目录名是四段 X.Y.Z.B（stable 恒为 .0），也允许三段与预发布后缀。
-VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?")
-
 # beta 纯自动只分四组：revert 归修复，安全条目只进安全组，破坏性用前缀不另开组。
 # 分组标题带 `##`，与 stable 的 releases/<VERSION>.md 同一形状：GitHub 与 storage README
 # 按 Markdown 渲染成小标题，App 侧 changelogHeading 去掉全部 `#` 后按分组渲染。
@@ -245,7 +236,7 @@ def fetch_json_file(path, label, missing_ok=False):
 # ---------------------------------------------------------------- SSH / SCP
 
 class Remote:
-    def __init__(self, known_hosts=None, key_name="openlist_key"):
+    def __init__(self, key_name="openlist_key"):
         self.host = env("SERVER_HOST")
         self.user = env("SERVER_USER")
         self.port = os.environ.get("SSH_PORT", "22")
@@ -254,12 +245,9 @@ class Remote:
         with open(self.key, "w", encoding="utf-8") as fh:
             fh.write(env("SERVER_SSH_KEY") + "\n")
         os.chmod(self.key, 0o600)
-        self.known_hosts = known_hosts
-        self.opts = ["-i", self.key, "-p", self.port, "-o", "BatchMode=yes"]
-        if known_hosts:
-            self.opts += ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
-        else:
-            self.opts += ["-o", "StrictHostKeyChecking=accept-new"]
+        # 主机密钥走 ssh 的 accept-new：首次见到就记录，之后变更即拒。
+        self.opts = ["-i", self.key, "-p", self.port, "-o", "BatchMode=yes",
+                     "-o", "StrictHostKeyChecking=accept-new"]
 
     @property
     def target(self):
@@ -281,23 +269,6 @@ class Remote:
             os.remove(self.key)
         except FileNotFoundError:
             pass
-
-
-def known_hosts_for(host, port):
-    """优先用 SERVER_KNOWN_HOSTS；没有就 ssh-keyscan 一次（TOFU），并提示补 secret。"""
-    path = os.path.join(runner_temp(), "known_hosts")
-    pinned = os.environ.get("SERVER_KNOWN_HOSTS", "")
-    if pinned:
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(pinned + "\n")
-        return path
-    result = subprocess.run(["ssh-keyscan", "-p", str(port), "-T", "10", host], capture_output=True, text=True)
-    if result.returncode != 0 or not result.stdout.strip():
-        die(f"无法获取 {host} 主机密钥")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(result.stdout)
-    warning("SERVER_KNOWN_HOSTS 未配置，本次用 ssh-keyscan 临时校验；建议补该 secret")
-    return path
 
 
 # ---------------------------------------------------------------- 版本
@@ -356,7 +327,7 @@ def cmd_decide(args):
     """push 到 main 时判断本次是 stable、beta，还是什么都不发。"""
     if os.environ.get("GITHUB_REF", "").startswith("refs/tags/"):
         print("tag push：通道由 ref 决定，decide 跳过")
-        write_env({"IS_RELEASE": "0", "RELEASE_TAG": "", "SKIP_PIPELINE": "0"})
+        write_env({"SKIP_PIPELINE": "0"})
         return
     version = read_version_file(args.version_file)
     head = args.sha or "HEAD"
@@ -385,9 +356,7 @@ def cmd_decide(args):
         notice(f"VERSION {version} → 发布正式版 {detail}")
     else:
         notice(f"本次发 beta：{detail}")
-    write_env({"IS_RELEASE": "1" if mode == "stable" else "0",
-               "RELEASE_TAG": detail if mode == "stable" else "",
-               "SKIP_PIPELINE": "1" if mode == "skip" else "0"})
+    write_env({"SKIP_PIPELINE": "1" if mode == "skip" else "0"})
 
 
 def cmd_version(args):
@@ -602,44 +571,6 @@ def cmd_notes(args):
 
 # ---------------------------------------------------------------- 构建
 
-def build_app(version, code):
-    lock_path = os.path.join(tempfile.gettempdir(), f"{PROJECT}-kotlin-release.lock")
-    with open(lock_path, "w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        run([
-            "./gradlew", ":composeApp:assembleRelease",
-            "-x", "lint", "-x", "lintVitalRelease", "-x", "lintVitalAnalyzeRelease",
-            "--no-parallel", "--max-workers=1",
-            f"-PVERSION_NAME={version}", f"-PVERSION_CODE={code}",
-        ])
-    src = "composeApp/build/outputs/apk/release/composeApp-release.apk"
-    if not os.path.isfile(src) or os.path.getsize(src) == 0:
-        die(f"构建产物不存在: {src}")
-    dst = artifact_name(version)
-    shutil.copyfile(src, dst)
-    print(f"产物就绪: {dst} (versionCode={code})")
-
-
-PLATFORMS = [
-    ("windows-x86_64", "payload-dumper-go_*_windows_amd64.tar.gz", "payload-dumper-go.exe",
-     "erofs-tools-*Cygwin_x86_64*.zip", "", ["cygwin1.dll", "extract.erofs.exe"]),
-    ("linux-x86_64", "payload-dumper-go_*_linux_amd64.tar.gz", "payload-dumper-go",
-     "erofs-tools-*Linux_x86_64*.zip", "", ["extract.erofs"]),
-    ("linux-arm64", "payload-dumper-go_*_linux_arm64.tar.gz", "payload-dumper-go",
-     "erofs-tools-*Linux_aarch64*.zip", "", ["extract.erofs"]),
-    ("darwin-x86_64", "payload-dumper-go_*_darwin_amd64.tar.gz", "payload-dumper-go",
-     "erofs-utils-*Darwin_x86_64*.zip", "v1.8.10-251217", ["extract.erofs"]),
-    ("darwin-arm64", "payload-dumper-go_*_darwin_arm64.tar.gz", "payload-dumper-go",
-     "erofs-utils-*Darwin_aarch64*.zip", "v1.8.10-251217", ["extract.erofs"]),
-    ("android-arm64-v8a", "payload-dumper-go_*_linux_arm64.tar.gz", "payload-dumper-go",
-     "erofs-tools-*Android_arm64*.zip", "", ["extract.erofs"]),
-    ("android-x86_64", "payload-dumper-go_*_linux_amd64.tar.gz", "payload-dumper-go",
-     "erofs-tools-*Android_x86_64*.zip", "", ["extract.erofs"]),
-    ("linux-x86_64-wsl", "payload-dumper-go_*_linux_amd64.tar.gz", "payload-dumper-go",
-     "erofs-tools-*WSL_x86_64*.zip", "", ["extract.erofs"]),
-]
-
-
 def pack(version):
     os.makedirs("output", exist_ok=True)
     for platform, dumper_glob, dumper_file, erofs_glob, erofs_tag, erofs_files in PLATFORMS:
@@ -680,20 +611,10 @@ def cmd_pack(args):
 
 
 def cmd_prepare(args):
+    """说明先过闸，再打 8 平台产物。"""
     write_notes(args.channel, args.version)
-    if args.kind == "app":
-        build_app(args.version, args.version_code)
-    else:
-        pack(args.version)
-        print(f"8 平台产物就绪 (channel={args.channel} versionCode={args.version_code})")
-
-
-def artifact_name(version):
-    return f"{PROJECT}-{version}-{APK_NAME_SUFFIX}.apk"
-
-
-def cmd_artifact_name(args):
-    print(artifact_name(args.version))
+    pack(args.version)
+    print(f"8 平台产物就绪 (channel={args.channel} versionCode={args.version_code})")
 
 
 # ---------------------------------------------------------------- 上传
@@ -942,175 +863,6 @@ def cmd_upload(args):
 
 # ---------------------------------------------------------------- 服务端
 
-def cmd_server_build(_args):
-    server = os.path.join(os.getcwd(), "server")
-    stage = os.path.join("dist", "go-stage")
-    out_tar = os.path.join("dist", "server.tar")
-    print("== go build（CGO_ENABLED=0 出静态二进制）==")
-    shutil.rmtree(stage, ignore_errors=True)
-    os.makedirs(os.path.join(stage, "server", "bin"))
-    envp = dict(os.environ, CGO_ENABLED="0")
-    run(["go", "build", "-trimpath", "-ldflags", "-s -w", "-o",
-         os.path.join("..", stage, "server", "bin", "server"), "./cmd/server"], cwd=server, env=envp)
-    os.makedirs(os.path.dirname(out_tar), exist_ok=True)
-    run(["tar", "-cf", out_tar, "-C", stage, "server"])
-    shutil.rmtree(stage, ignore_errors=True)
-    listing = out(["tar", "-tf", out_tar]).splitlines()
-    roots = {line.split("/")[0] for line in listing if line}
-    if roots != {"server"}:
-        die(f"tar 首层应只有 server/，实际是：{sorted(roots)}")
-    if "server/bin/server" not in listing:
-        die("tar 里缺少 server/bin/server——部署脚本 chmod +x bin/server 会失败")
-    print(f"== 产物 ==\n{out_tar} ({os.path.getsize(out_tar)} bytes)")
-
-
-def _slot_program(program, slot):
-    return program if slot == "a" else f"{program}B"
-
-
-def cmd_server_deploy(args):
-    """两槽无缝部署：装到空闲槽 → 确认它真的 bind 上 → 切 ACTIVE → 优雅停旧槽。
-
-    任何一步失败都不动正在服务的槽（新槽被停掉），所以「不切换」本身就是回滚。
-    依赖服务端的 SO_REUSEPORT：新旧进程能同时监听同一端口，内核分发新连接。
-    """
-    tar_file = args.tar
-    if not os.path.isfile(tar_file):
-        die(f"tar 不存在: {tar_file}")
-    base = env("BASE_DIR")
-    app_port = os.environ.get("APP_PORT", "8866")
-    program = os.environ.get("PROGRAM", PROJECT)
-    # 生产机的 supervisorctl 只在 aaPanel 的 pyenv 下（root 私有 0700），
-    # 非交互 shell 的 PATH 里没有它，写裸 "supervisorctl" 必然 command not found。
-    ctl = os.environ.get("SUPERVISORCTL", "/www/server/panel/pyenv/bin/supervisorctl")
-    bin_dir = f"{base}/bin"
-    staging = f"{bin_dir}/.staging"
-    commit = out(["git", "rev-parse", "--short=8", "HEAD"]).strip()
-    remote = Remote(key_name="deploy_key")
-
-    def ask(command):
-        return out(["ssh", *remote.opts, remote.target, command]).strip()
-
-    def listeners():
-        n = ask(f"ss -Hlnt '( sport = :{app_port} )' | wc -l")
-        return int(n) if n.isdigit() else 0
-
-    def healthy():
-        return subprocess.run(["ssh", *remote.opts, remote.target,
-                               f"curl -fsS -m 3 http://127.0.0.1:{app_port}/health"],
-                              capture_output=True).returncode == 0
-
-    def wait_healthy(rounds=15):
-        for _ in range(rounds):
-            if healthy():
-                return True
-            time.sleep(2)
-        return False
-
-    def slot_of(name):
-        return (ask(f"cat {sh(bin_dir + '/ACTIVE')} 2>/dev/null || echo a") or "a").strip().lower()
-
-    try:
-        active = slot_of(None)
-        if active not in ("a", "b"):
-            active = "a"
-        idle = "b" if active == "a" else "a"
-        idle_p = _slot_program(program, idle)
-        print(f"== install -> 槽 {idle}（当前 {active}，commit {commit}）==")
-        remote.run(f"mkdir -p {sh(staging)} {sh(bin_dir + '/a')} {sh(bin_dir + '/b')}")
-        remote.scp(tar_file, f"{staging}/server.tar")
-        # tar 首层是 server/，strip 一层后二进制在 staging/bin/server。
-        # 用 mv -T 落到槽内：rename(2) 原子替换，也不会撞正在运行的 inode（ETXTBSY）。
-        remote.run("set -e; cd " + sh(staging) + " && tar -xf server.tar --strip-components=1"
-                   " && rm -f server.tar && test -x bin/server"
-                   " && mv -Tf bin/server " + sh(bin_dir + "/" + idle + "/server")
-                   + " && chmod 755 " + sh(bin_dir + "/" + idle + "/server")
-                   + " && printf '%s\\n' " + sh(commit) + " > " + sh(bin_dir + "/" + idle + "/BUILD"))
-        print(f"== start {idle_p} ==")
-        remote.run(ctl + " start " + sh(idle_p + ":*") + " || true")
-        ready = False
-        for _ in range(20):
-            if listeners() >= 2 and healthy():
-                ready = True
-                break
-            time.sleep(2)
-        if not ready:
-            remote.run(ctl + " status " + sh(idle_p + ":*") + " || true")
-            remote.run("tail -n 40 " + sh(f"/www/server/panel/plugin/supervisor/log/{idle_p}.err.log")
-                       + " 2>/dev/null || true")
-            remote.run(ctl + " stop " + sh(idle_p + ":*") + " || true")
-            die(f"新槽 {idle} 未就绪（{app_port} 上监听数 {listeners()}）——旧槽 {active} 继续服务，未切换")
-        print(f"== 切 ACTIVE -> {idle}，停旧槽 ==")
-        remote.run("printf '%s\\n' " + sh(idle) + " > " + sh(bin_dir + "/ACTIVE"))
-        remote.run(ctl + " stop " + sh(_slot_program(program, active) + ":*") + " || true")
-        if not wait_healthy():
-            remote.run(ctl + " start " + sh(_slot_program(program, active) + ":*") + " || true")
-            remote.run("printf '%s\\n' " + sh(active) + " > " + sh(bin_dir + "/ACTIVE"))
-            die(f"切换后健康检查失败——已重新拉起旧槽 {active}")
-        print(f"deployed: 槽 {idle} 跑 {commit}；槽 {active} 留着上一版，可 server-rollback 无损切回")
-    except subprocess.CalledProcessError as exc:
-        die(f"部署失败（{exc.returncode}）")
-    finally:
-        try:
-            remote.run("rm -rf " + sh(staging))
-        except Exception:
-            pass
-        remote.close()
-
-
-def cmd_server_rollback(args):
-    """无缝回滚：先起另一个槽，确认它已 bind 且健康，再停当前槽。全程端口不空。"""
-    base = env("BASE_DIR")
-    app_port = os.environ.get("APP_PORT", "8866")
-    program = os.environ.get("PROGRAM", PROJECT)
-    ctl = os.environ.get("SUPERVISORCTL", "/www/server/panel/pyenv/bin/supervisorctl")
-    bin_dir = f"{base}/bin"
-    remote = Remote(key_name="deploy_key")
-
-    def ask(command):
-        return out(["ssh", *remote.opts, remote.target, command]).strip()
-
-    def listeners():
-        n = ask(f"ss -Hlnt '( sport = :{app_port} )' | wc -l")
-        return int(n) if n.isdigit() else 0
-
-    def healthy():
-        return subprocess.run(["ssh", *remote.opts, remote.target,
-                               f"curl -fsS -m 3 http://127.0.0.1:{app_port}/health"],
-                              capture_output=True).returncode == 0
-
-    try:
-        active = (ask(f"cat {sh(bin_dir + '/ACTIVE')} 2>/dev/null || echo a") or "a").strip().lower()
-        if active not in ("a", "b"):
-            active = "a"
-        target = "b" if active == "a" else "a"
-        target_p = _slot_program(program, target)
-        if not ask(f"test -x {sh(bin_dir + '/' + target + '/server')} && echo yes || echo no").startswith("yes"):
-            die(f"槽 {target} 没有可执行文件，无法回滚")
-        print(f"== 回滚 {active} -> {target} ==")
-        remote.run(ctl + " start " + sh(target_p + ":*") + " || true")
-        ready = False
-        for _ in range(20):
-            if listeners() >= 2 and healthy():
-                ready = True
-                break
-            time.sleep(2)
-        if not ready:
-            remote.run(ctl + " stop " + sh(target_p + ":*") + " || true")
-            die(f"目标槽 {target} 起不来——保持 {active} 不动")
-        remote.run("printf '%s\\n' " + sh(target) + " > " + sh(bin_dir + "/ACTIVE"))
-        remote.run(ctl + " stop " + sh(_slot_program(program, active) + ":*") + " || true")
-        if not healthy():
-            remote.run(ctl + " start " + sh(_slot_program(program, active) + ":*") + " || true")
-            remote.run("printf '%s\\n' " + sh(active) + " > " + sh(bin_dir + "/ACTIVE"))
-            die("回滚后仍不健康——已重新拉起原槽，需人工介入")
-        print(f"rolled back: 现在跑槽 {target}（{ask('cat ' + sh(bin_dir + '/' + target + '/BUILD') + ' 2>/dev/null')}）")
-    except subprocess.CalledProcessError as exc:
-        die(f"回滚失败（{exc.returncode}）")
-    finally:
-        remote.close()
-
-
 # ---------------------------------------------------------------- CLI
 
 def main(argv=None):
@@ -1138,7 +890,6 @@ def main(argv=None):
     p.set_defaults(func=cmd_notes)
 
     p = sub.add_parser("prepare", help="生成 release.md 并构建")
-    p.add_argument("--kind", choices=["app", "tool"], required=True)
     p.add_argument("--channel", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--version-code", required=True, type=int)
@@ -1162,20 +913,6 @@ def main(argv=None):
     p.add_argument("--file", default=POLICY_FILE)
     p.set_defaults(func=cmd_policy_beta)
 
-
-    p = sub.add_parser("server-build", help="Go 服务端构建打包")
-    p.set_defaults(func=cmd_server_build)
-
-    p = sub.add_parser("server-deploy", help="部署 server.tar")
-    p.add_argument("tar")
-    p.set_defaults(func=cmd_server_deploy)
-
-    p = sub.add_parser("server-rollback", help="把服务切回另一个槽（先起后停，不断服务）")
-    p.set_defaults(func=cmd_server_rollback)
-
-    p = sub.add_parser("artifact-name", help="打印客户端产物名")
-    p.add_argument("--version", required=True)
-    p.set_defaults(func=cmd_artifact_name)
 
     args = parser.parse_args(argv)
     args.func(args)
