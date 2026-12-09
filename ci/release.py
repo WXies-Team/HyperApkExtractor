@@ -14,7 +14,7 @@ OpenList 协议实现。
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
   server-build   Go 静态构建 + 打包 tar
-  server-deploy  上传 tar → 原子切 symlink → supervisorctl → 健康检查 → 失败回滚
+  server-deploy  上传 tar → 切 symlink → supervisorctl 重启 → 健康检查；失败不回滚，人工一条命令回退
   artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
 """
 import argparse
@@ -969,7 +969,9 @@ def cmd_server_deploy(args):
         die(f"tar 不存在: {tar_file}")
     base = env("BASE_DIR")
     app_port = os.environ.get("APP_PORT", "8866")
-    ctl = os.environ.get("SUPERVISORCTL", "supervisorctl")
+    # 生产机的 supervisorctl 只在 aaPanel 的 pyenv 下，且是 root 私有的 0700 文件；
+    # 非交互 shell 的 PATH 里没有它，写裸 "supervisorctl" 必然 command not found。
+    ctl = os.environ.get("SUPERVISORCTL", "/www/server/panel/pyenv/bin/supervisorctl")
     program = os.environ.get("PROGRAM", PROJECT)
     keep = int(os.environ.get("KEEP_RELEASES", "5"))
     release = out(["git", "rev-parse", "--short=8", "HEAD"]).strip()
@@ -985,20 +987,8 @@ def cmd_server_deploy(args):
         current = out(["ssh", *remote.opts, remote.target, f"readlink {sh(base + '/current')} || true"]).strip()
         print(f"current -> {current or '<none>'}  |  new: releases/{release}")
 
-        def rollback():
-            warning(f"deploy failed, rolling back to {current or 'none'}")
-            if current:
-                remote.run("ln -sfn " + sh(current) + " " + sh(base + "/current") +
-                           " && " + ctl + " restart " + sh(program + ":*"))
-                time.sleep(3)
-                if subprocess.run(["ssh", *remote.opts, remote.target,
-                                   f"curl -fsS http://127.0.0.1:{app_port}/health"], capture_output=True).returncode == 0:
-                    print("rollback healthy")
-                else:
-                    warning("rollback health check failed — inspect server manually")
-            else:
-                remote.run(ctl + " stop " + sh(program + ":*"))
-            sys.exit(1)
+        hint = (f"ln -sfn {current or '<上一个 release>'} {base}/current && "
+                + ctl + " restart " + sh(program + ":*"))
 
         try:
             print("== switch & restart ==")
@@ -1017,10 +1007,11 @@ def cmd_server_deploy(args):
                     break
                 time.sleep(2)
             if not healthy:
-                print("::error::health check failed after 30s", file=sys.stderr)
-                rollback()
-        except subprocess.CalledProcessError:
-            rollback()
+                # 不再自动回切：releases/ 全留着，人工一条命令就能退回上一个版本。
+                die(f"health check 30s 未通过。人工回滚：ssh root@<server> '{hint}'")
+        except subprocess.CalledProcessError as exc:
+            die(f"切换或重启失败（{exc.returncode}）。服务当前指向 {current or '<none>'}；"
+                f"排查后人工执行：{hint}")
         print(f"== prune (keep {keep}) ==")
         remote.run(f"cd {sh(base + '/releases')} && ls -1t | tail -n +{keep + 1} | xargs -r rm -rf")
         print(f"deployed: {release} -> {base}/current (health OK)")
