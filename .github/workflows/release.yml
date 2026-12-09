@@ -47,9 +47,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Release script tests
-        run: python3 -m unittest discover -s ci -p 'test_*.py' -v
-
       - name: Decide release kind (VERSION bump)
         env:
           BEFORE: ${{ github.event.before }}

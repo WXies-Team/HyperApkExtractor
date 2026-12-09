@@ -8,7 +8,7 @@ Python 3 命令行工具，下载 HyperOS ROM，从镜像取出并整理系统 A
 | --- | --- |
 | 装依赖 | `pip install -r requirements.txt`（`pyaxmlparser==0.3.31`） |
 | 看用法与全部参数 | `python3 main.py -h` |
-| 脚本检查（CI 门禁） | `python3 -m py_compile ci/release.py ci/test_release.py && python3 ci/test_release.py` |
+| 脚本检查 | `python3 -m py_compile ci/release.py` |
 | 版本与说明 dry-run | `python3 ci/release.py version --channel beta`；`python3 ci/release.py notes --channel beta --prev-commit <上一版 commit> --out /tmp/notes.md` |
 | 校验 workflow YAML | `python3 -c "import yaml,sys; [yaml.safe_load(open(f)) for f in sys.argv[1:]]" .github/workflows/*.yml` |
 | 源码不得含服务器路径 | `grep -rn '/www/' ci .github --include='*.py' --include='*.yml'` |

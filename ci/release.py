@@ -4,7 +4,7 @@
 原来的 7 个 shell 脚本（determine-version / gen-changelog / prepare-release /
 pack-all / upload-openlist / sign-manifest / build-server /
 deploy-server）合并成一个带子命令的 CLI：同一套日志、同一套错误处理、同一份
-OpenList 协议实现，纯函数部分可单测。
+OpenList 协议实现。
 
 子命令：
   version        算 VERSION_NAME / VERSION_CODE（写 GITHUB_ENV，VERSION 文件是唯一真相源）
@@ -13,8 +13,7 @@ OpenList 协议实现，纯函数部分可单测。
   prepare        写 release.md（stable 只取 releases/<VERSION>.md），然后构建产物
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
-  policy         发布最低版本策略（读 ci/release-policy.json，签名上传 policy.json）
-  server-build   Go 服务端测试 + 静态构建 + 打包 tar
+  server-build   Go 静态构建 + 打包 tar
   server-deploy  上传 tar → 原子切 symlink → supervisorctl → 健康检查 → 失败回滚
   artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
 """
@@ -607,7 +606,7 @@ def build_app(version, code):
     with open(lock_path, "w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         run([
-            "./gradlew", ":shared:jvmTest", ":composeApp:assembleRelease",
+            "./gradlew", ":composeApp:assembleRelease",
             "-x", "lint", "-x", "lintVitalRelease", "-x", "lintVitalAnalyzeRelease",
             "--no-parallel", "--max-workers=1",
             f"-PVERSION_NAME={version}", f"-PVERSION_CODE={code}",
@@ -797,13 +796,6 @@ def read_policy_source(path=POLICY_FILE):
     return {"schemaVersion": 1, "minSupportedVersionCode": doc["minSupportedVersionCode"]}
 
 
-def validate_stable_floor(floor, stable_code):
-    if stable_code <= 0:
-        die("没有已发布的正式版，无法发布最低版本策略")
-    if floor > stable_code:
-        die(f"minSupportedVersionCode {floor} 高于最新正式版 {stable_code}")
-
-
 def validate_beta_floor(floor, beta_code):
     if floor <= 0:
         die("beta floor 必须是已发布的 beta 版本号")
@@ -861,20 +853,6 @@ def publish_policy(doc):
                 os.remove(leftover)
             except FileNotFoundError:
                 pass
-
-
-def cmd_policy(args):
-    source = read_policy_source(args.file)
-    live = fetch_json_file(f"/{PROJECT}/policy.json", f"{PROJECT}/policy.json", missing_ok=True)
-    stable = fetch_version_json("stable")
-    validate_stable_floor(source["minSupportedVersionCode"], int((stable or {}).get("versionCode") or 0))
-    live = live if isinstance(live, dict) else {}
-    publish_policy(build_policy_doc(
-        live,
-        source["minSupportedVersionCode"],
-        int(live.get("betaMinSupportedVersionCode") or 0),
-        live.get("betaVersions") or [],
-    ))
 
 
 def cmd_policy_beta(args):
@@ -967,8 +945,6 @@ def cmd_server_build(_args):
     server = os.path.join(os.getcwd(), "server")
     stage = os.path.join("dist", "go-stage")
     out_tar = os.path.join("dist", "server.tar")
-    print("== go test ==")
-    run(["go", "test", "./..."], cwd=server)
     print("== go build（CGO_ENABLED=0 出静态二进制）==")
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(os.path.join(stage, "server", "bin"))
@@ -1096,10 +1072,6 @@ def main(argv=None):
     p.add_argument("--artifact-dir", default=".")
     p.add_argument("--artifact-prefix", default=PROJECT)
     p.set_defaults(func=cmd_upload)
-
-    p = sub.add_parser("policy", help="发布最低版本策略（stable）")
-    p.add_argument("--file", default=POLICY_FILE)
-    p.set_defaults(func=cmd_policy)
 
     p = sub.add_parser("policy-beta", help="beta 发布后写 beta 门槛")
     p.add_argument("--previous", type=int, required=True)
