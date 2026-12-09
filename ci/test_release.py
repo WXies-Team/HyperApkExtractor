@@ -179,60 +179,6 @@ class NotesTest(unittest.TestCase):
             self.assertEqual(fh.read().strip(), "亮点\n\n## 修复\n- 修复闪退。")
 
 
-class ReplaceNotesTest(unittest.TestCase):
-    """回填只许换 notes：其余字段与签名边界不能被动到。"""
-
-    def doc(self):
-        return {
-            "schemaVersion": 2,
-            "versionName": "1.0.4.0",
-            "versionCode": 1000400,
-            "channel": "stable",
-            "publishedAt": "2026-12-08T00:53:16Z",
-            "commit": "ffaa95cc",
-            "notes": "新增\n- 旧文案",
-            "artifacts": [{"platform": "android-arm64-v8a", "sha256": "deadbeef"}],
-        }
-
-    def test_only_notes_changes(self):
-        before = self.doc()
-        after = release.replace_notes(before, "## 新增\n- 新文案\n")
-        self.assertEqual(after["notes"], "## 新增\n- 新文案")
-        self.assertEqual({k: v for k, v in after.items() if k != "notes"},
-                         {k: v for k, v in before.items() if k != "notes"})
-        self.assertEqual(list(after), list(before), "键顺序变了会破坏已签名字节的语义等价")
-        self.assertEqual(before["notes"], "新增\n- 旧文案", "不许就地改入参")
-
-    def test_empty_notes_rejected(self):
-        with self.assertRaises(SystemExit):
-            release.replace_notes(self.doc(), "  \n")
-
-    def test_other_schema_rejected(self):
-        doc = self.doc()
-        doc["schemaVersion"] = 3
-        with self.assertRaises(SystemExit):
-            release.replace_notes(doc, "文本")
-
-    def test_non_object_rejected(self):
-        with self.assertRaises(SystemExit):
-            release.replace_notes([1, 2], "文本")
-
-
-class PickVersionsTest(unittest.TestCase):
-    def test_only_four_segment_names_kept_and_sorted(self):
-        names = ["1.0.4.0", "README.md", "以前的版本", "1.0.10.0", "1.0.4.3", "version.json",
-                 "1.0.2.0", "docs", "", None]
-        self.assertEqual(release.pick_versions(names),
-                         ["1.0.2.0", "1.0.4.0", "1.0.4.3", "1.0.10.0"])
-
-    def test_non_version_names_rejected(self):
-        self.assertEqual(release.pick_versions(["1.0.4", "v1.0.4.0", "1.0.4.0-rc.1", "1.0.4.0.1"]), [])
-
-    def test_empty_is_empty(self):
-        self.assertEqual(release.pick_versions([]), [])
-        self.assertEqual(release.pick_versions(None), [])
-
-
 class ArtifactNameTest(unittest.TestCase):
     def setUp(self):
         release.PROJECT = "CalorieDiary"

@@ -10,7 +10,6 @@ OpenList 协议实现，纯函数部分可单测。
   version        算 VERSION_NAME / VERSION_CODE（写 GITHUB_ENV，VERSION 文件是唯一真相源）
   decide         判通道：VERSION 变更→stable，不变→beta，已发过→skip（不发 beta）
   notes          生成 beta 的 release.md（四组、Changelog: skip、未分类 notice）
-  sync-notes     回填已发布版本的说明（重签 version.json + 换 README，不动产物）
   prepare        写 release.md（stable 只取 releases/<VERSION>.md），然后构建产物
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
@@ -532,13 +531,12 @@ def group_changelog(segments):
     return lines, unmatched
 
 
-def git_log(prev_commit, upto="HEAD"):
+def git_log(prev_commit):
+    rng = "HEAD"
     if prev_commit and subprocess.run(
         ["git", "rev-parse", "-q", "--verify", f"{prev_commit}^{{commit}}"], capture_output=True
     ).returncode == 0:
-        rng = f"{prev_commit}..{upto}"
-    else:
-        rng = upto
+        rng = f"{prev_commit}..HEAD"
     raw = out(["git", "log", "--no-merges", "--pretty=format:%s%n%b%x00", rng])
     return [s.strip() for s in raw.split("\0") if s.strip()]
 
@@ -565,9 +563,9 @@ def read_stable_notes(version):
     return text
 
 
-def generate_beta_notes(prev_commit, upto="HEAD"):
+def generate_beta_notes(prev_commit):
     """beta 纯自动：只出四组，不写需要人判断的测试重点、已知问题、升级说明。"""
-    lines, unmatched = group_changelog(git_log(prev_commit, upto))
+    lines, unmatched = group_changelog(git_log(prev_commit))
     if unmatched:
         head = "；".join(unmatched[:5])
         notice(f"跳过 {len(unmatched)} 条未分类提交：{head}")
@@ -590,134 +588,6 @@ def write_notes(channel, version, prev_commit=None):
         fh.write(text + "\n")
     print(f"release.md 就绪: channel={channel} version={version} ({len(text.splitlines())} 行)")
     return text
-
-
-def replace_notes(doc, text):
-    """只换 notes 字段，其余键值与顺序原样保留——清单是签名的对象，顺手改别的字段等于伪造发布。"""
-    if not isinstance(doc, dict):
-        die("version.json 必须是 JSON 对象")
-    text = (text or "").strip()
-    if not text:
-        die("发布说明为空，拒绝改写线上清单")
-    if doc.get("schemaVersion") != 2:
-        die(f"只支持改写 schemaVersion 2，线上是 {doc.get('schemaVersion')}")
-    out = dict(doc)
-    out["notes"] = text
-    return out
-
-
-def list_dir(path):
-    """列 OpenList 目录：对象不存在返回空列表，其余错误重试 3 次后失败关闭。"""
-    api = f"{STORAGE}/api/fs/list?path=" + urllib.parse.quote(path, safe="/")
-    for attempt in range(3):
-        try:
-            doc = json.loads(http_get(api))
-            if "object not found" in str(doc.get("message") or ""):
-                return []
-            if doc.get("code") == 200:
-                return [x.get("name") for x in (doc.get("data") or {}).get("content") or []]
-            raise ValueError("unexpected AList response")
-        except Exception:
-            if attempt == 2:
-                die(f"读取目录 {path} 失败（已重试 3 次）：看不清线上版本时拒绝改写")
-            time.sleep((attempt + 1) * 2)
-    return []
-
-
-def pick_versions(names):
-    """从目录名里挑四段版本名并按版本序排列；README、归档目录之类的噪音忽略。纯函数。"""
-    codes = {n: version_code(n) for n in (names or []) if n and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", n)}
-    return sorted(codes, key=lambda n: codes[n])
-
-
-def stored_versions(channel):
-    base = f"/{PROJECT}/{channel}"
-    return pick_versions(list_dir(base) + list_dir(f"{base}/以前的版本"))
-
-
-def stored_manifest(channel, version):
-    """返回 (清单, 目录路径)；当前目录与归档目录都找不到就失败关闭。"""
-    for folder in (f"/{PROJECT}/{channel}/{version}", f"/{PROJECT}/{channel}/以前的版本/{version}"):
-        doc = fetch_json_file(f"{folder}/version.json", f"{folder}/version.json", missing_ok=True)
-        if doc:
-            return doc, folder
-    die(f"线上找不到 {channel}/{version} 的清单，拒绝改写")
-
-
-def baseline_before(commit):
-    """取该构建之前最近的 tag；拿不到返回空串，由调用方跳过而不是退回全量历史。"""
-    result = subprocess.run(["git", "describe", "--tags", "--abbrev=0", f"{commit}^"],
-                            capture_output=True, text=True)
-    return result.stdout.strip() if result.returncode == 0 else ""
-
-
-def cmd_sync_notes(args):
-    """回填已发布版本的发布说明：只换 notes 文本与 README，产物、版本号、发布时刻都不动。
-
-    version.json 是 ECDSA 签名的，改完必须用同一把私钥重签，否则客户端验签失败就当无更新——
-    所以这一步只能在有 UPDATER_PRIVATE_KEY 的环境（CI 的 sync-notes workflow）里跑。
-    stable 取 releases/<VERSION>.md；beta 按线上清单链推出每版的增量基线重新生成，
-    基线推不出来就跳过并告警：宁可不改，也不能把全量历史写成某个 beta 的说明。
-    """
-    targets = stored_versions(args.channel) if args.all else [args.version]
-    if not any(targets):
-        die("要么给 --version，要么给 --all")
-    if not targets:
-        die(f"线上 {args.channel} 没有版本目录，无需回填")
-    manifests = {v: stored_manifest(args.channel, v) for v in targets}
-    root = fetch_json_file(f"/{PROJECT}/{args.channel}/version.json",
-                           f"/{PROJECT}/{args.channel}/version.json", missing_ok=True)
-    latest = (root or {}).get("versionName")
-    base = os.path.join(env("OPENLIST_STORAGE_DIR"), PROJECT, args.channel)
-    remote = Remote()
-    done, skipped = [], []
-    try:
-        for index, version in enumerate(targets):
-            doc, folder = manifests[version]
-            if args.channel == "stable":
-                text = read_stable_notes(version)
-            else:
-                commit = doc.get("commit") or ""
-                prev = manifests[targets[index - 1]][0].get("commit", "") if index else ""
-                prev = prev or baseline_before(commit)
-                if not commit or not prev:
-                    skipped.append((version, "缺 commit 或推不出增量基线"))
-                    continue
-                text = generate_beta_notes(prev, commit)
-            readme = os.path.join(runner_temp(), f"sync-{version}.md")
-            with open(readme, "w", encoding="utf-8") as fh:
-                fh.write(text.strip() + "\n")
-            dest = folder.strip("/")
-            if doc.get("schemaVersion") != 2:
-                # 老 schema 的清单客户端根本不读（只接受 2），重签它没有意义还有风险；
-                # 但 README 是给人看的，照样修好，并明确说明清单没动。
-                remote.scp(readme, f"{dest}/README.md")
-                skipped.append((version, f"清单是 schemaVersion {doc.get('schemaVersion')}，只改 README"))
-                continue
-            local = os.path.join(runner_temp(), f"sync-{version}.json")
-            with open(local, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(replace_notes(doc, text), ensure_ascii=False, indent=2) + "\n")
-            sign_manifest(local)
-            remote.scp(local, f"{dest}/version.json")
-            remote.scp(local + ".sig", f"{dest}/version.json.sig")
-            remote.scp(readme, f"{dest}/README.md")
-            if version == latest:
-                remote.scp(local, f"{base}/version.json")
-                remote.scp(local + ".sig", f"{base}/version.json.sig")
-                remote.scp(readme, f"{base}/README.md")
-            done.append(version)
-            print(f"已回填 {args.channel}/{version}（{'含通道根' if version == latest else '仅版本目录'}）")
-    finally:
-        remote.close()
-        for version in targets:
-            for suffix in (".json", ".json.sig", ".md"):
-                try:
-                    os.remove(os.path.join(runner_temp(), f"sync-{version}{suffix}"))
-                except FileNotFoundError:
-                    pass
-    for version, why in skipped:
-        warning(f"{args.channel}/{version} 未改清单：{why}")
-    print(f"重签清单 {len(done)} 个，未改清单 {len(skipped)} 个")
 
 
 def cmd_notes(args):
@@ -1214,12 +1084,6 @@ def main(argv=None):
     p.add_argument("--version", required=True)
     p.add_argument("--version-code", required=True, type=int)
     p.set_defaults(func=cmd_prepare)
-
-    p = sub.add_parser("sync-notes", help="回填已发布版本的发布说明（重签清单 + 换 README）")
-    p.add_argument("--channel", required=True, choices=["beta", "stable"])
-    p.add_argument("--version", default="", help="单个版本；与 --all 二选一")
-    p.add_argument("--all", action="store_true", help="回填线上该通道的全部在档版本")
-    p.set_defaults(func=cmd_sync_notes)
 
     p = sub.add_parser("pack", help="工具仓 8 平台打包")
     p.add_argument("--version", required=True)
