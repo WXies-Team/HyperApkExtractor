@@ -233,21 +233,6 @@ class PickVersionsTest(unittest.TestCase):
         self.assertEqual(release.pick_versions(None), [])
 
 
-class CheckSubjectTest(unittest.TestCase):
-    def test_valid(self):
-        for subject in ("feat: 支持导入", "fix(ui): 修复闪退", "feat!: 移除入口",
-                        "ci: 同步模板", 'Revert "feat: x"', "Merge branch 'main'"):
-            self.assertTrue(release.check_subject(subject), subject)
-
-    def test_invalid(self):
-        for subject in ("Fix: 大写类型", "feat：全角冒号", "feat:", "feat: 结尾有句号。",
-                        "update readme", "feat:  " + "x" * 120):
-            self.assertFalse(release.check_subject(subject), subject)
-
-    def test_skip_marker_is_allowed(self):
-        self.assertTrue(release.check_subject("随便写的标题 [skip changelog]"))
-
-
 class ArtifactNameTest(unittest.TestCase):
     def setUp(self):
         release.PROJECT = "CalorieDiary"

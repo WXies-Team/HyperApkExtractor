@@ -18,7 +18,6 @@ OpenList 协议实现，纯函数部分可单测。
   server-build   Go 服务端测试 + 静态构建 + 打包 tar
   server-deploy  上传 tar → 原子切 symlink → supervisorctl → 健康检查 → 失败回滚
   artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
-  check-msg      校验提交/PR 标题（本地 hook 用 --strict，CI 用默认警告）
 """
 import argparse
 import base64
@@ -48,7 +47,6 @@ ALLOWED_PLATFORMS = {
     "linux-arm64", "linux-x86_64", "linux-x86_64-wsl",
     "darwin-arm64", "darwin-x86_64", "windows-x86_64",
 }
-TYPE_HEADER = "feat|fix|perf|refactor|docs|test|build|ci|chore|revert|style"
 
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
 CONVENTIONAL = re.compile(r"^([a-z]+)(?:\(([^)]*)\))?(!)?:\s*(.+)$")
@@ -56,7 +54,6 @@ AUTO_REVERT = re.compile(r'^Revert "(.*)"$')
 BREAKING_FOOTER = re.compile(r"^BREAKING(?: |-)CHANGE:")
 SKIP_TRAILER = re.compile(r"^\s*changelog\s*:\s*skip\s*$", re.IGNORECASE)
 SKIP_SUBJECT = re.compile(r"\[skip changelog\]", re.IGNORECASE)
-HEADER_LIMIT = 100
 # 版本目录名是四段 X.Y.Z.B（stable 恒为 .0），也允许三段与预发布后缀。
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?")
 
@@ -1185,45 +1182,6 @@ def cmd_server_deploy(args):
         remote.close()
 
 
-# ---------------------------------------------------------------- 提交标题
-
-def check_subject(subject):
-    if AUTO_REVERT.match(subject) or subject.startswith("Merge "):
-        return True
-    if SKIP_SUBJECT.search(subject):
-        return True
-    if len(subject) > HEADER_LIMIT:
-        return False
-    match = re.fullmatch(rf"({TYPE_HEADER})(\([a-z0-9_.-]+\))?(!)?: \S.*", subject)
-    return bool(match) and not subject.endswith((".", "。"))
-
-
-def cmd_check_msg(args):
-    strict = args.strict
-    subjects = []
-    if args.message:
-        subjects = [args.message.splitlines()[0]]
-    elif args.file:
-        text = open(args.file, encoding="utf-8").read()
-        lines = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
-        subjects = [lines[0]] if lines else []
-    elif args.range:
-        raw = out(["git", "log", "--no-merges", "--pretty=format:%s%x00", args.range])
-        subjects = [s for s in raw.split("\0") if s.strip()]
-    else:
-        die("check-msg 需要 --message / --file / --range 之一")
-
-    bad = [s for s in subjects if not check_subject(s)]
-    if not bad:
-        print(f"commit message OK ({len(subjects)} 条)")
-        return
-    for subject in bad:
-        message = f"标题不合规: {subject!r}（需要 type(scope)!: 描述，type 小写，ASCII 冒号，描述非空，≤{HEADER_LIMIT} 字符）"
-        print(("::error::" if strict else "::warning::") + message, file=sys.stderr)
-    if strict:
-        sys.exit(1)
-
-
 # ---------------------------------------------------------------- CLI
 
 def main(argv=None):
@@ -1296,13 +1254,6 @@ def main(argv=None):
     p = sub.add_parser("artifact-name", help="打印客户端产物名")
     p.add_argument("--version", required=True)
     p.set_defaults(func=cmd_artifact_name)
-
-    p = sub.add_parser("check-msg", help="校验提交/PR 标题")
-    p.add_argument("--message", default="")
-    p.add_argument("--file", default="")
-    p.add_argument("--range", default="")
-    p.add_argument("--strict", action="store_true")
-    p.set_defaults(func=cmd_check_msg)
 
     args = parser.parse_args(argv)
     args.func(args)
