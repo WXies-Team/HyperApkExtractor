@@ -14,7 +14,7 @@ OpenList 协议实现。
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
   server-build   Go 静态构建 + 打包 tar
-  server-deploy  上传 tar → 切 symlink → supervisorctl 重启 → 健康检查（失败即红，无回滚）
+  server-deploy  解包 → mv -T 换 bin/server → supervisorctl 重启 → 健康检查（失败即红）
   artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
 """
 import argparse
@@ -969,47 +969,52 @@ def cmd_server_deploy(args):
         die(f"tar 不存在: {tar_file}")
     base = env("BASE_DIR")
     app_port = os.environ.get("APP_PORT", "8866")
+    program = os.environ.get("PROGRAM", PROJECT)
     # 生产机的 supervisorctl 只在 aaPanel 的 pyenv 下，且是 root 私有的 0700 文件；
     # 非交互 shell 的 PATH 里没有它，写裸 "supervisorctl" 必然 command not found。
     ctl = os.environ.get("SUPERVISORCTL", "/www/server/panel/pyenv/bin/supervisorctl")
-    program = os.environ.get("PROGRAM", PROJECT)
-    keep = int(os.environ.get("KEEP_RELEASES", "5"))
-    release = out(["git", "rev-parse", "--short=8", "HEAD"]).strip()
+    staging = f"{base}/bin/.staging"
+    binary = f"{base}/bin/server"
+    log_base = f"/www/server/panel/plugin/supervisor/log/{program}"
+    commit = out(["git", "rev-parse", "--short=8", "HEAD"]).strip()
     remote = Remote(key_name="deploy_key")
     try:
-        print("== upload ==")
-        remote.run(f"mkdir -p {sh(base + '/releases/' + release)}")
-        remote.scp(tar_file, f"{base}/releases/{release}/server.tar")
-        print("== extract ==")
-        remote.run("set -e; cd " + sh(f"{base}/releases/{release}") +
-                   " && tar -xf server.tar --strip-components=1 && rm server.tar && chmod +x bin/server")
-        print(f"new release: releases/{release}  （旧版本仍留在 releases/ 里，仅当历史目录）")
-
-        try:
-            print("== switch & restart ==")
-            remote.run("ln -sfn " + sh(f"{base}/releases/{release}") + " " + sh(base + "/current") +
-                       " && " + ctl + " restart " + sh(program + ":*"))
-            remote.run(ctl + " status " + sh(program + ":*") + " || true")
-            remote.run("tail -n 80 " + sh(base + "/current/logs/server.log") + " 2>/dev/null || tail -n 80 " +
-                       sh(base + "/current/server.log") + " 2>/dev/null || journalctl -u " + PROJECT +
-                       " -n 80 --no-pager 2>/dev/null || true")
-            print("== health check ==")
-            healthy = False
-            for _ in range(15):
-                if subprocess.run(["ssh", *remote.opts, remote.target,
-                                   f"curl -fsS http://127.0.0.1:{app_port}/health"], capture_output=True).returncode == 0:
-                    healthy = True
-                    break
-                time.sleep(2)
-            if not healthy:
-                die("health check 30s 未通过——部署到此为止，不做任何自动处置")
-        except subprocess.CalledProcessError as exc:
-            die(f"切换或重启失败（{exc.returncode}），不做任何自动处置")
-        print(f"== prune (keep {keep}) ==")
-        remote.run(f"cd {sh(base + '/releases')} && ls -1t | tail -n +{keep + 1} | xargs -r rm -rf")
-        print(f"deployed: {release} -> {base}/current (health OK)")
+        print(f"== upload ({commit}) ==")
+        remote.run(f"mkdir -p {sh(staging)}")
+        remote.scp(tar_file, f"{staging}/server.tar")
+        # 产物只有一个静态二进制（tar 里就 server/bin/server 一个文件），落到固定路径即可。
+        # 先解到 staging 再 mv -T 换 inode：直接覆盖正在运行的可执行文件会 ETXTBSY。
+        print("== install ==")
+        # tar 首层是 server/，strip 一层后二进制落在 staging/bin/server。
+        remote.run("set -e; cd " + sh(staging) + " && tar -xf server.tar --strip-components=1"
+                   " && rm -f server.tar && mv -Tf bin/server " + sh(binary) +
+                   " && chmod 755 " + sh(binary) +
+                   " && printf '%s\n' " + sh(commit) + " > " + sh(base + "/bin/BUILD"))
+        print("== restart ==")
+        remote.run(ctl + " restart " + sh(program + ":*"))
+        remote.run(ctl + " status " + sh(program + ":*") + " || true")
+        remote.run("tail -n 80 " + sh(log_base + ".out.log") + " 2>/dev/null || tail -n 80 " +
+                   sh(log_base + ".err.log") + " 2>/dev/null || true")
+        print("== health check ==")
+        healthy = False
+        for _ in range(15):
+            if subprocess.run(["ssh", *remote.opts, remote.target,
+                               f"curl -fsS http://127.0.0.1:{app_port}/health"], capture_output=True).returncode == 0:
+                healthy = True
+                break
+            time.sleep(2)
+        if not healthy:
+            # 二进制已被覆盖，没有旧副本可退；要恢复只能检出历史 commit 重新构建部署。
+            die(f"health check 30s 未通过：{binary}（{commit}）需重新构建或回退代码后重发")
+    except subprocess.CalledProcessError as exc:
+        die(f"上传/安装/重启失败（{exc.returncode}）")
     finally:
+        try:
+            remote.run("rm -rf " + sh(staging))
+        except Exception:
+            pass
         remote.close()
+    print(f"deployed: {binary} ({commit})")
 
 
 # ---------------------------------------------------------------- CLI
