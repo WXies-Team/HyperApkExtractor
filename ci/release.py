@@ -14,7 +14,7 @@ OpenList 协议实现。
   pack           工具仓 8 平台打包
   upload         上传产物 + 生成并签名 version.json + 更新下载卡片 + 归档
   server-build   Go 静态构建 + 打包 tar
-  server-deploy  上传 tar → 切 symlink → supervisorctl 重启 → 健康检查；失败不回滚，人工一条命令回退
+  server-deploy  上传 tar → 切 symlink → supervisorctl 重启 → 健康检查（失败即红，无回滚）
   artifact-name  打印客户端产物名（供 workflow 拼 GitHub Release 资产）
 """
 import argparse
@@ -976,7 +976,6 @@ def cmd_server_deploy(args):
     keep = int(os.environ.get("KEEP_RELEASES", "5"))
     release = out(["git", "rev-parse", "--short=8", "HEAD"]).strip()
     remote = Remote(key_name="deploy_key")
-    current = ""
     try:
         print("== upload ==")
         remote.run(f"mkdir -p {sh(base + '/releases/' + release)}")
@@ -984,11 +983,7 @@ def cmd_server_deploy(args):
         print("== extract ==")
         remote.run("set -e; cd " + sh(f"{base}/releases/{release}") +
                    " && tar -xf server.tar --strip-components=1 && rm server.tar && chmod +x bin/server")
-        current = out(["ssh", *remote.opts, remote.target, f"readlink {sh(base + '/current')} || true"]).strip()
-        print(f"current -> {current or '<none>'}  |  new: releases/{release}")
-
-        hint = (f"ln -sfn {current or '<上一个 release>'} {base}/current && "
-                + ctl + " restart " + sh(program + ":*"))
+        print(f"new release: releases/{release}  （旧版本仍留在 releases/ 里，仅当历史目录）")
 
         try:
             print("== switch & restart ==")
@@ -1007,11 +1002,9 @@ def cmd_server_deploy(args):
                     break
                 time.sleep(2)
             if not healthy:
-                # 不再自动回切：releases/ 全留着，人工一条命令就能退回上一个版本。
-                die(f"health check 30s 未通过。人工回滚：ssh root@<server> '{hint}'")
+                die("health check 30s 未通过——部署到此为止，不做任何自动处置")
         except subprocess.CalledProcessError as exc:
-            die(f"切换或重启失败（{exc.returncode}）。服务当前指向 {current or '<none>'}；"
-                f"排查后人工执行：{hint}")
+            die(f"切换或重启失败（{exc.returncode}），不做任何自动处置")
         print(f"== prune (keep {keep}) ==")
         remote.run(f"cd {sh(base + '/releases')} && ls -1t | tail -n +{keep + 1} | xargs -r rm -rf")
         print(f"deployed: {release} -> {base}/current (health OK)")
