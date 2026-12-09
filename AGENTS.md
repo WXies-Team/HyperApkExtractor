@@ -15,8 +15,6 @@ Python 3 命令行工具，下载 HyperOS ROM，从镜像取出并整理系统 A
 
 本地运行需要 Python 3.x、`aria2c`、7zip；`tools/` 内置 `payload-dumper-go` 与 `extract.erofs`。自托管 runner 工作区会保留，看产物前先查 `output/` 是否有残留。
 
-一次性配置提交钩子 `git config core.hooksPath .githooks`：这一条**替代**全局规则「不改 git config」中本仓库的本地 `core.hooksPath`，仅限该键。
-
 ## 发版
 
 - `VERSION` 是四段 `X.Y.Z.B` 的唯一版本源，stable 的 `B` 恒为 `0`；改 `VERSION` 的那次推送就是发版。版本号、通道、分组与文案口径见 `release` 技能，本文件不复述。
