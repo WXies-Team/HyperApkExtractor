@@ -40,12 +40,12 @@ python main.py [-h] [-d URL] [-p] [-i] [-f] [-t Int String] [-a] [-n] [-u] [-m] 
 
 | 版本 | 适合 | 下载 |
 | --- | --- | --- |
-| 正式版 Stable | 日常使用，稳定优先（推荐） | [stable/](https://storage.horatio.cn/HyperApkExtractor/stable/) · [GitHub Releases](https://github.com/WXies-Team/HyperApkExtractor/releases) |
-| 测试版 Beta | 想先试新功能、帮忙挑毛病 | [beta/](https://storage.horatio.cn/HyperApkExtractor/beta/) |
+| 正式版 Stable | 日常使用，稳定优先（推荐） | [stable/](https://storage.horatio.cn/Product/HyperApkExtractor/stable/) · [GitHub Releases](https://github.com/WXies-Team/HyperApkExtractor/releases) |
+| 测试版 Beta | 想先试新功能、帮忙挑毛病 | [beta/](https://storage.horatio.cn/Product/HyperApkExtractor/beta/) |
 
 - 每个版本目录都附有这次更新了什么：正式版的说明按版本人工整理在仓库 `releases/`，测试版的说明由流水线自动生成
 - 压缩包已自带 `tools/` 依赖（payload-dumper-go、extract.erofs），解压即用
-- 下载中心首页：[https://storage.horatio.cn/HyperApkExtractor](https://storage.horatio.cn/HyperApkExtractor/)
+- 下载中心首页：[https://storage.horatio.cn/Product/HyperApkExtractor](https://storage.horatio.cn/Product/HyperApkExtractor/)
 
 ## 自己运行
 

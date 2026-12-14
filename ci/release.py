@@ -33,6 +33,8 @@ import urllib.request
 
 PROJECT = "HyperApkExtractor"
 STORAGE = "https://storage.horatio.cn"
+# 对外目录：物理目录由 OPENLIST_STORAGE_DIR 决定，这里只给客户端和网页看的路径
+STORAGE_ROOT = f"/Product/{PROJECT}"
 POLICY_FILE = "ci/release-policy.json"
 # 平台词形是白名单：旧的 `-android-arm64-release` 之类不能静默混进清单。
 ALLOWED_PLATFORMS = {
@@ -65,7 +67,7 @@ CARD_HTML = """<div style="max-width: 780px; margin: 0 auto; padding: 4px; font-
 <div style="font-size: 13px; opacity: 0.75;">两个版本通道相互独立 · 按需要选择，各通道按策略保留历史版本</div>
 </div>
 <div style="display: flex; flex-direction: column; gap: 14px;">
-<a href="/HyperApkExtractor/stable/" style="display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-radius: 14px; border: 1px solid rgba(125,125,125,0.22); background: rgba(125,125,125,0.05); text-decoration: none; color: inherit; box-sizing: border-box;">
+<a href="/Product/HyperApkExtractor/stable/" style="display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-radius: 14px; border: 1px solid rgba(125,125,125,0.22); background: rgba(125,125,125,0.05); text-decoration: none; color: inherit; box-sizing: border-box;">
 <div style="display: flex; flex-direction: column; gap: 6px; min-width: 0;">
 <div style="display: flex; align-items: center; gap: 8px;">
 <span style="font-size: 16px; font-weight: 600;">正式版 (Stable)</span>
@@ -75,7 +77,7 @@ CARD_HTML = """<div style="max-width: 780px; margin: 0 auto; padding: 4px; font-
 </div>
 <div style="font-size: 13px; font-weight: 600; color: #16a34a; white-space: nowrap; margin-left: 16px; flex-shrink: 0;">进入通道 →</div>
 </a>
-<a href="/HyperApkExtractor/beta/" style="display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-radius: 14px; border: 1px solid rgba(125,125,125,0.22); background: rgba(125,125,125,0.05); text-decoration: none; color: inherit; box-sizing: border-box;">
+<a href="/Product/HyperApkExtractor/beta/" style="display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-radius: 14px; border: 1px solid rgba(125,125,125,0.22); background: rgba(125,125,125,0.05); text-decoration: none; color: inherit; box-sizing: border-box;">
 <div style="display: flex; flex-direction: column; gap: 6px; min-width: 0;">
 <div style="display: flex; align-items: center; gap: 8px;">
 <span style="font-size: 16px; font-weight: 600;">测试版 (Beta)</span>
@@ -129,6 +131,14 @@ def env(name, required=True):
     return value
 
 
+def storage_base():
+    """OpenList 物理目录：必须与对外路径 STORAGE_ROOT 对齐，否则发出去的是 404 地址。"""
+    base = os.path.join(env("OPENLIST_STORAGE_DIR"), PROJECT)
+    if not base.rstrip("/").endswith(STORAGE_ROOT):
+        die(f"OPENLIST_STORAGE_DIR 指向 {base}，与对外路径 {STORAGE_ROOT} 不一致")
+    return base
+
+
 def write_env(pairs):
     path = os.environ.get("GITHUB_ENV")
     if not path:
@@ -158,17 +168,17 @@ def http_get(url, timeout=20):
 def fetch_version_json(channel):
     """读通道根 version.json；不存在返回 None；网络/格式错误重试 3 次后 fail closed。
 
-    不能直连 /HyperApkExtractor/<channel>/version.json —— 那是 SPA 路由，返回前端 HTML。
+    不能直连 /Product/HyperApkExtractor/<channel>/version.json —— 那是 SPA 路由，返回前端 HTML。
     先取 /api/fs/get 的 data.raw_url，再读真正的 JSON。把「不存在」误判成「网络失败」
     会让首版永远发不出去；反过来会把 BUILD 归 1，发出低于线上的版本。
     """
-    api = f"{STORAGE}/api/fs/get?path=" + urllib.parse.quote(f"/{PROJECT}/{channel}/version.json", safe="/")
+    api = f"{STORAGE}/api/fs/get?path=" + urllib.parse.quote(f"{STORAGE_ROOT}/{channel}/version.json", safe="/")
     raw = ""
     for attempt in range(3):
         try:
             doc = json.loads(http_get(api))
             if "object not found" in str(doc.get("message") or ""):
-                notice(f"{PROJECT}/{channel}/version.json 不存在，按首次发版处理")
+                notice(f"{STORAGE_ROOT}/{channel}/version.json 不存在，按首次发版处理")
                 return None
             raw = (doc.get("data") or {}).get("raw_url") or ""
             if doc.get("code") == 200 and raw:
@@ -176,7 +186,7 @@ def fetch_version_json(channel):
             raise ValueError("unexpected AList response")
         except Exception:
             if attempt == 2:
-                die(f"读取服务器 {PROJECT}/{channel}/version.json 失败（已重试 3 次）：无法确认上一版时拒绝发版")
+                die(f"读取服务器 {STORAGE_ROOT}/{channel}/version.json 失败（已重试 3 次）：无法确认上一版时拒绝发版")
             time.sleep((attempt + 1) * 2)
     for attempt in range(3):
         try:
@@ -186,7 +196,7 @@ def fetch_version_json(channel):
             return doc
         except Exception:
             if attempt == 2:
-                die(f"{PROJECT}/{channel} version.json 缺少 versionName（文件损坏或 raw_url 失效）")
+                die(f"{STORAGE_ROOT}/{channel} version.json 缺少 versionName（文件损坏或 raw_url 失效）")
             time.sleep((attempt + 1) * 2)
     return None
 
@@ -680,7 +690,7 @@ def build_manifest(artifacts, version, code, channel, notes, commit):
         entries.append({
             "platform": derive_platform(name, version),
             "fileName": name,
-            "url": f"{STORAGE}/{PROJECT}/{channel}/{version}/{name}",
+            "url": f"{STORAGE}{STORAGE_ROOT}/{channel}/{version}/{name}",
             "sha256": hashlib.sha256(data).hexdigest(),
             "size": len(data),
         })
@@ -758,7 +768,7 @@ def publish_policy(doc):
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     sign_manifest(tmp)
-    base = os.path.join(env("OPENLIST_STORAGE_DIR"), PROJECT)
+    base = storage_base()
     remote = Remote()
     try:
         remote.run(f"mkdir -p {sh(base)}")
@@ -778,7 +788,7 @@ def publish_policy(doc):
 
 
 def cmd_policy_beta(args):
-    live = fetch_json_file(f"/{PROJECT}/policy.json", f"{PROJECT}/policy.json", missing_ok=True)
+    live = fetch_json_file(f"{STORAGE_ROOT}/policy.json", f"{PROJECT}/policy.json", missing_ok=True)
     live = live if isinstance(live, dict) else {}
     if args.previous == args.version_code:
         print("同一版本重跑，跳过 beta 策略更新")
@@ -806,7 +816,7 @@ def cmd_upload(args):
         "beta_version_code": str(code),
         "beta_prev_code": str(prev_code),
     })
-    base = os.path.join(env("OPENLIST_STORAGE_DIR"), PROJECT)
+    base = storage_base()
     version_dir = f"{base}/{args.channel}/{args.version}"
     keep = 2 if args.channel == "beta" else 3
     remote = Remote()
