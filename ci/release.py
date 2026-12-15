@@ -337,7 +337,7 @@ def cmd_decide(args):
     """push 到 main 时判断本次是 stable、beta，还是什么都不发。"""
     if os.environ.get("GITHUB_REF", "").startswith("refs/tags/"):
         print("tag push：通道由 ref 决定，decide 跳过")
-        write_env({"SKIP_PIPELINE": "0"})
+        write_env({"SKIP_PIPELINE": "0", "RELEASE_CHANNEL": "stable"})
         return
     version = read_version_file(args.version_file)
     head = args.sha or "HEAD"
@@ -366,7 +366,7 @@ def cmd_decide(args):
         notice(f"VERSION {version} → 发布正式版 {detail}")
     else:
         notice(f"本次发 beta：{detail}")
-    write_env({"SKIP_PIPELINE": "1" if mode == "skip" else "0"})
+    write_env({"SKIP_PIPELINE": "1" if mode == "skip" else "0", "RELEASE_CHANNEL": mode})
 
 
 def cmd_version(args):

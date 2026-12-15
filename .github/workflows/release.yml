@@ -61,7 +61,14 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             CHANNEL=stable; TAG="$GITHUB_REF_NAME"
           else
-            CHANNEL=beta; TAG=""
+            CHANNEL="${RELEASE_CHANNEL:?decide 未给出发布通道}"
+            TAG=""
+            if [[ "$CHANNEL" == "stable" ]]; then
+              TAG="$(tr -d '[:space:]' < VERSION)"
+            elif [[ "$CHANNEL" != "beta" ]]; then
+              echo "::error::decide 返回了未知发布通道: $CHANNEL"
+              exit 1
+            fi
           fi
           echo "channel=$CHANNEL tag=$TAG"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
@@ -121,11 +128,16 @@ jobs:
         run: |
           set -Eeuo pipefail
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG_NAME" >/dev/null 2>&1; then
-            echo "tag $TAG_NAME 已存在，跳过"
-            exit 0
+            echo "::error::tag $TAG_NAME 已存在，拒绝覆盖"
+            exit 1
           fi
+          TAG_SHA=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/tags" \
+            -f tag="$TAG_NAME" \
+            -f message="Release $TAG_NAME" \
+            -f object="$GITHUB_SHA" \
+            -f type=commit --jq .sha)
           gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$TAG_NAME" -f sha="$GITHUB_SHA"
+            -f ref="refs/tags/$TAG_NAME" -f sha="$TAG_SHA"
 
       - name: Create GitHub Release (stable only)
         if: env.CHANNEL == 'stable'
