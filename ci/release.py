@@ -60,7 +60,17 @@ REVERT_PREFIX = "回滚："
 BETA_HEADER = "测试版自动构建"
 EMPTY_NOTES = "本次更新修复了一些问题并优化了稳定性。"
 NOTES_DIR = "releases"
-HIDDEN = {"docs", "chore", "ci", "build", "refactor", "test", "style"}
+# 更新日志只保留用户可感知的变化；标准内部类型与常见维护别名默认隐藏。
+# 标准集合来自 @commitlint/config-conventional / conventional-changelog：
+# docs style chore refactor test build ci。
+# 兼容生态常见维护类型（release-please/deps、wip/temp/merge、initial/init）及本仓历史
+# 使用的 actions（CI 别名）；device/copy/security/hotfix/improvement 等可能影响用户，不默认隐藏。
+HIDDEN = {
+    "docs", "style", "chore", "refactor", "test", "build", "ci",
+    "actions", "release", "deps", "dependencies", "wip", "temp", "merge",
+    "initial", "init",
+}
+HIDDEN_SCOPES = {"ci", "release"}
 CARD_HTML = """<div style="max-width: 780px; margin: 0 auto; padding: 4px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
 <div style="text-align: center; margin: 16px 0 20px 0;">
 <div style="font-size: 22px; font-weight: 700; margin-bottom: 6px;">HyperOS 下载中心</div>
@@ -460,11 +470,16 @@ def parse_commit(segment):
     if not match:
         return ("__unmatched__", subject, False, False)
     typ, scope, bang, desc = match.group(1), match.group(2) or "", match.group(3), match.group(4).strip()
-    if typ in HIDDEN or (typ == "fix" and scope == "ci"):
+    breaking = bool(bang) or any(BREAKING_FOOTER.match(line) for line in lines[1:])
+    if scope in HIDDEN_SCOPES:
         return None
+    if typ in HIDDEN:
+        if not breaking:
+            return None
+        # 隐藏类型带 breaking 时必须保留给用户；自动说明无独立 breaking 组，归入「修复」加前缀。
+        typ = "fix"
     if typ == "revert":
         typ = "fix"
-    breaking = bool(bang) or any(BREAKING_FOOTER.match(line) for line in lines[1:])
     security = typ == "fix" and (scope == "security" or re.search(r"CVE-\d+", body))
     return (typ, desc, breaking, security)
 
