@@ -6,10 +6,9 @@ Python 3 命令行工具：下载 HyperOS ROM，从镜像取出并整理系统 A
 
 - 装依赖：`pip install -r requirements.txt`（`pyaxmlparser==0.3.31`）；本机还需 `aria2c`、7zip
 - 用法：`python3 main.py -h`
-- 脚本检查：`python3 -m py_compile ci/release.py`
-- 发版 dry-run：`python3 ci/release.py version --channel beta`；`python3 ci/release.py notes --channel beta --prev-commit <上一版 commit> --out /tmp/notes.md`
-- 校验 workflow YAML：`python3 -c "import yaml,sys; [yaml.safe_load(open(f)) for f in sys.argv[1:]]" .github/workflows/*.yml`
-- 源码不得含服务器路径：`grep -rn '/www/' ci .github --include='*.py' --include='*.yml'`
+- 本地最小验证（编写代码时只跑这些）：`python3 -m py_compile ci/release.py`；校验 workflow YAML：`python3 -c "import yaml,sys; [yaml.safe_load(open(f)) for f in sys.argv[1:]]" .github/workflows/*.yml`；源码不得含服务器路径：`grep -rn '/www/' ci .github --include='*.py' --include='*.yml'`
+- 发版 dry-run（仅排障，不是本地构建）：`python3 ci/release.py version --channel beta`；`python3 ci/release.py notes --channel beta --prev-commit <上一版 commit> --out /tmp/notes.md`
+- 完整构建必须交给 GitHub Actions：`.github/workflows/release.yml` 调 `ci/release.py prepare` 打 8 平台产物并上传；本地不运行 `release.py prepare`/`pack` 或完整 8 平台打包，需要完整产物时手动触发 workflow。
 - 自托管 runner 工作区会保留，看产物前先查 `output/` 残留
 
 ## 硬约束
@@ -26,5 +25,6 @@ Python 3 命令行工具：下载 HyperOS ROM，从镜像取出并整理系统 A
 
 ## 验证
 
-- 上表「脚本检查」「校验 workflow YAML」「源码不得含服务器路径」三条全部通过，并写明各自跑了什么、哪些没跑；`git status --short` 不含生成物。
+- 编写代码时本地只跑最小验证：「脚本检查」「校验 workflow YAML」「源码不得含服务器路径」三条全部通过并汇报跑了什么；`git status --short` 不含生成物。
+- 不在本地运行 `release.py prepare`/`pack` 或 8 平台完整打包；完整 build 与发版由 `.github/workflows/release.yml` 在 Actions 执行。
 - 同一失败检查连续两次不过，停下报告假设与下一步。
