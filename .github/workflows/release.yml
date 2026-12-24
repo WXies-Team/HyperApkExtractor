@@ -42,6 +42,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          # 本机 runner 按仓库专用：保留工作区状态，避免每次清空
+          clean: false
 
       - name: Decide release kind (VERSION bump)
         env:

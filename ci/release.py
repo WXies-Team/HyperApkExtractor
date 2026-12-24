@@ -17,6 +17,7 @@ OpenList 协议实现。
 import argparse
 import base64
 import fcntl
+import fnmatch
 import glob
 import hashlib
 import json
@@ -30,6 +31,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 PROJECT = "HyperApkExtractor"
 STORAGE = "https://storage.horatio.cn"
@@ -620,10 +622,42 @@ def cmd_notes(args):
 
 # ---------------------------------------------------------------- 构建
 
-def pack(version):
-    os.makedirs("output", exist_ok=True)
-    for platform, dumper_glob, dumper_file, erofs_glob, erofs_tag, erofs_files in PLATFORMS:
-        target = f"{PROJECT}-{platform}"
+PLATFORMS = [
+    ("windows-x86_64", "payload-dumper-go_*_windows_amd64.tar.gz", "payload-dumper-go.exe",
+     "erofs-tools-*Cygwin_x86_64*.zip", "", ["cygwin1.dll", "extract.erofs.exe"]),
+    ("linux-x86_64", "payload-dumper-go_*_linux_amd64.tar.gz", "payload-dumper-go",
+     "erofs-tools-*Linux_x86_64*.zip", "", ["extract.erofs"]),
+    ("linux-arm64", "payload-dumper-go_*_linux_arm64.tar.gz", "payload-dumper-go",
+     "erofs-tools-*Linux_aarch64*.zip", "", ["extract.erofs"]),
+    ("darwin-x86_64", "payload-dumper-go_*_darwin_amd64.tar.gz", "payload-dumper-go",
+     "erofs-utils-*Darwin_x86_64*.zip", "v1.8.10-251217", ["extract.erofs"]),
+    ("darwin-arm64", "payload-dumper-go_*_darwin_arm64.tar.gz", "payload-dumper-go",
+     "erofs-utils-*Darwin_aarch64*.zip", "v1.8.10-251217", ["extract.erofs"]),
+    ("android-arm64-v8a", "payload-dumper-go_*_linux_arm64.tar.gz", "payload-dumper-go",
+     "erofs-tools-*Android_arm64*.zip", "", ["extract.erofs"]),
+    ("android-x86_64", "payload-dumper-go_*_linux_amd64.tar.gz", "payload-dumper-go",
+     "erofs-tools-*Android_x86_64*.zip", "", ["extract.erofs"]),
+    ("linux-x86_64-wsl", "payload-dumper-go_*_linux_amd64.tar.gz", "payload-dumper-go",
+     "erofs-tools-*WSL_x86_64*.zip", "", ["extract.erofs"]),
+]
+
+
+def _download_patterns(dest, repo, patterns, tag=None):
+    """同一 release 的多条 glob 合并成一次 gh 调用，避免 8 个平台重复下载工具。"""
+    os.makedirs(dest, exist_ok=True)
+    cmd = ["gh", "release", "download"]
+    if tag:
+        cmd.append(tag)
+    cmd += ["--repo", repo, "--clobber"]
+    for pattern in patterns:
+        cmd += ["--pattern", pattern]
+    run(cmd, cwd=dest)
+
+
+def _pack_platform(version, spec, downloads):
+    platform, dumper_glob, dumper_file, erofs_glob, erofs_tag, erofs_files = spec
+    target = f"{PROJECT}-{platform}"
+    try:
         shutil.rmtree(target, ignore_errors=True)
         os.makedirs(os.path.join(target, "tools"), exist_ok=True)
         for entry in glob.glob("repo/*"):
@@ -632,25 +666,53 @@ def pack(version):
                 shutil.copytree(entry, dest, dirs_exist_ok=True)
             else:
                 shutil.copy2(entry, dest)
-        with tempfile.TemporaryDirectory() as tmp:
-            run(["gh", "release", "download", "--repo", "ssut/payload-dumper-go",
-                 "--pattern", dumper_glob, "--clobber"], cwd=tmp)
-            cmd = ["gh", "release", "download"]
-            if erofs_tag:
-                cmd.append(erofs_tag)
-            cmd += ["--repo", "sekaiacg/erofs-tools", "--pattern", erofs_glob, "--clobber"]
-            run(cmd, cwd=tmp)
-            tools = os.path.abspath(os.path.join(target, "tools"))
-            for name in os.listdir(tmp):
-                path = os.path.join(tmp, name)
-                if name.endswith(".zip"):
-                    run(["unzip", "-o", "-j", path, *erofs_files, "-d", tools])
-                elif name.endswith(".tar.gz"):
-                    run(["tar", "-xzf", path, "-C", tools, dumper_file])
-        run(["7z", "a", "-y", os.path.abspath(f"{PROJECT}-{platform}.zip"), "./*"],
-            cwd=target, stdout=subprocess.DEVNULL)
-        shutil.move(f"{PROJECT}-{platform}.zip", f"output/{PROJECT}-{version}-{platform}.zip")
+        tools = os.path.abspath(os.path.join(target, "tools"))
+        dumper_dir = downloads["payload"]
+        for name in sorted(os.listdir(dumper_dir)):
+            if not fnmatch.fnmatch(name, dumper_glob):
+                continue
+            path = os.path.join(dumper_dir, name)
+            if name.endswith(".zip"):
+                run(["unzip", "-o", "-j", path, dumper_file, "-d", tools])
+            elif name.endswith(".tar.gz"):
+                run(["tar", "-xzf", path, "-C", tools, dumper_file])
+        erofs_dir = downloads[("erofs", erofs_tag)]
+        for name in sorted(os.listdir(erofs_dir)):
+            if not fnmatch.fnmatch(name, erofs_glob):
+                continue
+            path = os.path.join(erofs_dir, name)
+            if name.endswith(".zip"):
+                run(["unzip", "-o", "-j", path, *erofs_files, "-d", tools])
+        zip_path = os.path.abspath(f"output/{PROJECT}-{version}-{platform}.zip")
+        run(["7z", "a", "-y", zip_path, "./*"], cwd=target, stdout=subprocess.DEVNULL)
         print(f"packed: output/{PROJECT}-{version}-{platform}.zip")
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def pack(version):
+    # clean:false 会保留旧 output；每次先清掉，避免旧版本 zip 被一起上传/占盘。
+    shutil.rmtree("output", ignore_errors=True)
+    os.makedirs("output", exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        downloads = {"payload": os.path.join(tmp, "payload")}
+        _download_patterns(
+            downloads["payload"],
+            "ssut/payload-dumper-go",
+            sorted({spec[1] for spec in PLATFORMS}),
+        )
+        for erofs_tag in sorted({spec[4] for spec in PLATFORMS}):
+            patterns = sorted({spec[3] for spec in PLATFORMS if spec[4] == erofs_tag})
+            dest = os.path.join(tmp, f"erofs-{erofs_tag or 'latest'}")
+            downloads[("erofs", erofs_tag)] = dest
+            _download_patterns(dest, "sekaiacg/erofs-tools", patterns, tag=erofs_tag or None)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(_pack_platform, version, spec, downloads)
+                for spec in PLATFORMS
+            ]
+            for future in futures:
+                future.result()
     if not glob.glob(f"output/{PROJECT}-{version}-*.zip"):
         die("no platform archives produced")
 
