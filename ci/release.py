@@ -436,13 +436,30 @@ def cmd_version(args):
 # ---------------------------------------------------------------- changelog
 
 CONTROL_TOKEN = re.compile(r"(?i)\[\s*(?:skip\s+(?:release|changelog|ci)|ci\s+skip)\s*\]")
+# GitHub squash/merge 标题末尾常附 PR 编号，只用于 Git 历史溯源，不进用户说明。
+PR_SUFFIX = re.compile(r"\s*(?:\(#\d+\)|（#\d+）|\[#\d+\])\s*$")
+
+
+def strip_pr_suffix(text):
+    """去掉标题末尾的 PR 引用；按约定只处理括号包裹的编号，保留正文里的 issue 引用。"""
+    while True:
+        cleaned = PR_SUFFIX.sub("", text).rstrip()
+        if cleaned == text:
+            return cleaned
+        text = cleaned
+
+
+def apply_changelog_filters(text):
+    """控制标记与末尾 PR 引用不进任何用户文案。"""
+    text = EMOJI.sub("", text)
+    text = CONTROL_TOKEN.sub("", text)
+    text = strip_pr_suffix(text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
 
 
 def clean_text(text):
     """控制标记不进用户文案：[skip release] / [skip changelog] / [skip ci] 是给流水线看的。"""
-    text = EMOJI.sub("", text)
-    text = CONTROL_TOKEN.sub("", text)
-    return re.sub(r"[ \t]{2,}", " ", text).strip()
+    return apply_changelog_filters(text)
 
 
 def parse_commit(segment):
@@ -451,7 +468,7 @@ def parse_commit(segment):
     revert 不是用户视角的分类，归到修复；其余非 feat/fix/perf 的类型进未分类提示。
     """
     lines = segment.splitlines()
-    subject = lines[0].strip() if lines else ""
+    subject = strip_pr_suffix(lines[0].strip()) if lines else ""
     body = "\n".join(lines[1:])
     if SKIP_SUBJECT.search(subject) or any(SKIP_TRAILER.match(line) for line in lines[1:]):
         return None
@@ -572,12 +589,18 @@ def generate_beta_notes(prev_commit):
     return "\n".join(out_lines)
 
 
+def public_notes(text):
+    """公开正文统一兜底：stable 人工稿或历史格式里的 PR 编号在发布前剥离。"""
+    return "\n".join(strip_pr_suffix(line) for line in text.splitlines())
+
+
 def write_notes(channel, version, prev_commit=None):
     """release.md 是流水线唯一的公开正文：stable 取人工文件，beta 纯自动生成。"""
     if channel == "stable":
         text = read_stable_notes(version)
     else:
         text = generate_beta_notes(fetch_prev_commit("beta") if prev_commit is None else prev_commit)
+    text = public_notes(text)
     with open("release.md", "w", encoding="utf-8") as fh:
         fh.write(text + "\n")
     print(f"release.md 就绪: channel={channel} version={version} ({len(text.splitlines())} 行)")
@@ -589,6 +612,7 @@ def cmd_notes(args):
         text = read_stable_notes(args.version)
     else:
         text = generate_beta_notes(args.prev_commit or fetch_prev_commit("beta"))
+    text = public_notes(text)
     with open(args.out, "w", encoding="utf-8") as fh:
         fh.write(text + "\n")
     print(f"发布说明已生成: {args.out} ({len(text.splitlines())} 行, channel={args.channel})")
@@ -851,9 +875,11 @@ def cmd_upload(args):
         if not os.path.isfile("release.md"):
             die("release.md 缺失：README、GitHub Release 与 version.json.notes 必须同源")
         with open("release.md", encoding="utf-8") as fh:
-            notes = fh.read().strip()
+            notes = public_notes(fh.read().strip())
         if not notes:
             die("release.md 为空：README、GitHub Release 与 version.json.notes 必须同源")
+        with open("release.md", "w", encoding="utf-8") as fh:
+            fh.write(notes + "\n")
         remote.scp("release.md", version_dir + "/README.md")
         remote.scp("release.md", f"{base}/{args.channel}/README.md")
         manifest = build_manifest(artifacts, args.version, code, args.channel,
